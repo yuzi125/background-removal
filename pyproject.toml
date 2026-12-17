@@ -1,0 +1,15 @@
+[project]
+name = "portrait-cutout"
+version = "0.1.0"
+description = "2D 人像去背"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.26",
+    "onnxruntime>=1.16",
+    "pillow>=10",
+    "pydantic>=2",
+    "rembg>=2.0.57",
+]
+
+[tool.uv]
+package = false
