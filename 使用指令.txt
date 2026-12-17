@@ -1,1 +1,2 @@
 python .\remove_bg.py
+python .\split_layers.py

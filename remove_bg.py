@@ -2,24 +2,50 @@
 
 預設使用 isnet-anime，適合平塗動漫人像。首次執行會下載模型到使用者目錄 .u2net。
 
-依賴裝在專案的 uv 環境。用法（PowerShell）::
+依賴裝在專案的 uv 環境。直接執行會改用 .venv；也可以用 uv run。用法（PowerShell）::
 
     uv sync
-    uv run python remove_bg.py
+    python remove_bg.py
     uv run python remove_bg.py data\\images.jpg -o output\\images.png
 """
 
 from __future__ import annotations
 
 import argparse
+import os
+import subprocess
 import sys
 from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+_REEXEC_ENV = "PORTRAIT_CUTOUT_PYTHON"
+
+
+def _reexec_with_venv() -> None:
+    """目前的 Python 不是專案環境時，改用 .venv 重新執行同一條指令。"""
+    if os.environ.get(_REEXEC_ENV) == "1":
+        return
+    venv_python = ROOT / ".venv" / "Scripts" / "python.exe"
+    if not venv_python.is_file():
+        return
+    current = Path(sys.executable)
+    try:
+        same = current.resolve().samefile(venv_python.resolve())
+    except OSError:
+        same = str(current).casefold() == str(venv_python).casefold()
+    if same:
+        return
+    os.environ[_REEXEC_ENV] = "1"
+    raise SystemExit(subprocess.call([str(venv_python), *sys.argv]))
+
+
+if __name__ == "__main__":
+    _reexec_with_venv()
 
 import numpy as np
 from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-ROOT = Path(__file__).resolve().parent
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 DEFAULT_MODEL = "isnet-anime"
 

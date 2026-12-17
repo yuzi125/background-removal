@@ -1,5 +1,6 @@
 .venv/
 output/
+models/
 __pycache__/
 *.py[cod]
 data/
