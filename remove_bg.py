@@ -34,7 +34,6 @@ class RemoveBgJob(BaseModel):
     input_path: Path
     output_path: Path
     model: str = DEFAULT_MODEL
-    preview: bool = True
     crop: bool = False
     matting: bool = False
     clean: bool = False
@@ -109,20 +108,6 @@ def harden_alpha(alpha: np.ndarray, low: int, high: int) -> np.ndarray:
     return out
 
 
-def composite_checker(image: Image.Image, cell: int = 16) -> Image.Image:
-    rgba = image.convert("RGBA")
-    width, height = rgba.size
-    yy, xx = np.indices((height, width))
-    dark = ((xx // cell + yy // cell) % 2).astype(bool)
-    board = np.empty((height, width, 3), dtype=np.uint8)
-    board[:] = (236, 236, 236)
-    board[dark] = (196, 196, 196)
-    src = np.asarray(rgba).astype(np.float32)
-    coverage = src[..., 3:4] / 255.0
-    merged = src[..., :3] * coverage + board.astype(np.float32) * (1.0 - coverage)
-    return Image.fromarray(merged.astype(np.uint8), mode="RGB")
-
-
 def crop_to_subject(image: Image.Image) -> Image.Image:
     box = image.getchannel("A").point(lambda v: 255 if v > 8 else 0).getbbox()
     if box is None:
@@ -151,35 +136,18 @@ def remove_background(image: Image.Image, job: RemoveBgJob) -> Image.Image:
     return result
 
 
-def save_preview(original: Image.Image, cutout: Image.Image, path: Path) -> None:
-    left = original.convert("RGB")
-    right = composite_checker(cutout)
-    if left.size != right.size:
-        right.save(path)
-        return
-    gap = 8
-    canvas = Image.new("RGB", (left.width * 2 + gap, left.height), (24, 24, 24))
-    canvas.paste(left, (0, 0))
-    canvas.paste(right, (left.width + gap, 0))
-    canvas.save(path)
-
-
 def default_output(src: Path) -> Path:
     return ROOT / "output" / f"{src.stem}.png"
 
 
-def run_job(job: RemoveBgJob) -> tuple[Path, Path | None, float]:
+def run_job(job: RemoveBgJob) -> tuple[Path, float]:
     image = Image.open(job.input_path)
     result = remove_background(image, job)
     job.output_path.parent.mkdir(parents=True, exist_ok=True)
     result.save(job.output_path)
     alpha = np.asarray(result.getchannel("A"))
     coverage = float((alpha > 8).mean())
-    preview_path = None
-    if job.preview:
-        preview_path = job.output_path.with_name(f"{job.output_path.stem}_preview.png")
-        save_preview(image, result, preview_path)
-    return job.output_path, preview_path, coverage
+    return job.output_path, coverage
 
 
 def iter_inputs(path: Path) -> list[Path]:
@@ -216,7 +184,6 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--crop", action="store_true", help="裁到主體外框")
     parser.add_argument("--matting", action="store_true", help="啟用 alpha matting（較慢）")
     parser.add_argument("--clean", action="store_true", help="形態學清理遮罩碎點")
-    parser.add_argument("--no-preview", action="store_true", help="不輸出左右對照圖")
     return parser.parse_args(argv)
 
 
@@ -236,7 +203,6 @@ def main(argv: list[str] | None = None) -> int:
                 input_path=src,
                 output_path=output,
                 model=args.model,
-                preview=not args.no_preview,
                 crop=args.crop,
                 matting=args.matting,
                 clean=args.clean,
@@ -244,11 +210,9 @@ def main(argv: list[str] | None = None) -> int:
         except ValueError as exc:
             print(exc, file=sys.stderr)
             return 1
-        saved, preview, coverage = run_job(job)
+        saved, coverage = run_job(job)
         print(f"前景占比 {coverage:.1%}")
         print(f"輸出 {saved}")
-        if preview is not None:
-            print(f"對照 {preview}")
     return 0
 
 
