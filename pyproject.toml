@@ -4,14 +4,20 @@ version = "0.1.0"
 description = "2D 人像去背"
 requires-python = ">=3.10"
 dependencies = [
+    "accelerate>=1.0",
+    "bitsandbytes>=0.45",
     "clipparse[psd]>=0.2",
+    "huggingface_hub>=0.26",
     "numpy>=1.26",
     "onnxruntime>=1.16",
     "opencv-python-headless>=4.10",
     "pillow>=10",
     "psd-tools>=1.10",
     "pydantic>=2",
+    "qwen-vl-utils>=0.0.14",
     "rembg>=2.0.57",
+    "torch>=2.5",
+    "transformers>=4.57",
 ]
 
 [tool.uv]

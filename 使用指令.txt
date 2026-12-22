@@ -1,2 +1,8 @@
 python .\remove_bg.py
 python .\split_layers.py
+python .\split_layers_ab.py
+python .\split_layers_ab.py data\images.jpg --mode a -o output\ab_a.psd
+python .\split_layers_ab.py data\images.jpg --mode b -o output\ab_b.psd
+
+# Mode B 權重之後再下載，現在不要下：
+# huggingface-cli download huihui-ai/Huihui-Qwen3-VL-8B-Instruct-abliterated --local-dir models\qwen3-vl-8b-uncensored
