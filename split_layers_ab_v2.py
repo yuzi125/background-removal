@@ -95,7 +95,7 @@ QWEN_PROMPT = (
     "on other characters or excluded objects that overlap this character. "
     "Return ONLY a JSON object in this exact format: "
     '{"characters": [{"bbox_2d": [x1, y1, x2, y2], "label": "short description", '
-    '"points": {"positive": [[x, y], [x, y]], "negative": [[x, y]]}}], '
+    '"points": {"positive": [[x, y], [x, y], [x, y]], "negative": [[x, y]]}}], '
     '"exclude": [{"bbox_2d": [x1, y1, x2, y2], "label": "type"}]}. '
     "bbox_2d and points use relative coordinates in [0, 1000], "
     "x1 y1 is top-left and x2 y2 is bottom-right. "
@@ -177,6 +177,7 @@ class PipelineConfig(BaseModel):
     qwen_min_box_area_ratio: float = Field(default=0.008, ge=0.0, le=1.0)
     qwen_sample_points: int = Field(default=3, ge=1, le=9)
     qwen_max_prompt_points: int = Field(default=6, ge=1, le=12)
+    qwen_min_box_cover: float = Field(default=0.25, ge=0.0, le=1.0)
 
 
 @dataclass
@@ -448,6 +449,7 @@ class CharacterMask:
     box: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
     name: str = ""
     front_score: int = 0
+    seeds: list[tuple[float, float]] = field(default_factory=list)
     image: Image.Image | None = field(default=None, repr=False)
 
 
@@ -622,9 +624,13 @@ def _absorb_residual(
     for char in chars:
         covered |= char.prob >= cfg.refine_threshold
     residual = ((foreground > 128) & ~covered).astype(np.uint8)
-    count, labels, stats, _centroids = cv2.connectedComponentsWithStats(residual, connectivity=8)
+    count, labels, stats, centroids = cv2.connectedComponentsWithStats(residual, connectivity=8)
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (metrics.small_kernel, metrics.small_kernel))
     dilated = [cv2.dilate((char.prob >= cfg.refine_threshold).astype(np.uint8), kernel) > 0 for char in chars]
+    mask_dist = []
+    for char in chars:
+        marker = np.where(char.prob >= cfg.refine_threshold, 0, 1).astype(np.uint8)
+        mask_dist.append(cv2.distanceTransform(marker, cv2.DIST_L2, 5))
     large_area = int(cfg.large_residual_area_ratio * image_area)
     grown_kernel = np.ones((metrics.med_kernel * 2 - 1, metrics.med_kernel * 2 - 1), np.uint8)
     grown: list[CharacterMask] = []
@@ -634,9 +640,12 @@ def _absorb_residual(
         if not dilated:
             continue
         overlaps = [int(np.count_nonzero(component & zone)) for zone in dilated]
-        best = int(np.argmax(overlaps))
-        if overlaps[best] <= 0 or overlaps[best] * 2 < area:
+        touching = [index for index, overlap in enumerate(overlaps) if overlap > 0]
+        if not touching or max(overlaps) * 2 < area:
             continue
+        cx = min(max(int(round(float(centroids[label][0]))), 0), width - 1)
+        cy = min(max(int(round(float(centroids[label][1]))), 0), height - 1)
+        best = min(touching, key=lambda index: float(mask_dist[index][cy, cx]))
         if area >= large_area:
             print(f"殘差補上人物，面積 {area}", flush=True)
             coarse = Image.fromarray(component.astype(np.uint8) * 255)
@@ -651,18 +660,50 @@ def _absorb_residual(
     return chars
 
 
+def _character_seeds(char: CharacterMask) -> list[tuple[float, float]]:
+    if char.seeds:
+        return list(char.seeds)
+    point = _deepest_point(char.prob >= 0.5)
+    if point is None:
+        return []
+    return [(float(point[0]), float(point[1]))]
+
+
 def _assign_exclusive(chars: list[CharacterMask], cfg: PipelineConfig) -> list[CharacterMask]:
     if not chars:
         return []
     stack = np.stack([char.prob for char in chars], axis=0)
-    winner = np.argmax(stack, axis=0)
     peak = stack.max(axis=0)
     valid = peak >= cfg.refine_threshold
-    contested = (stack >= cfg.refine_threshold).sum(axis=0) >= 2
+    claimed = stack >= cfg.refine_threshold
+    contested = claimed.sum(axis=0) >= 2
+    seed_dist = []
+    height, width = peak.shape
+    for char in chars:
+        seeds = _character_seeds(char)
+        marker = np.ones(peak.shape, dtype=np.uint8)
+        for px, py in seeds:
+            x = min(max(int(round(px)), 0), width - 1)
+            y = min(max(int(round(py)), 0), height - 1)
+            marker[y, x] = 0
+        if not seeds:
+            marker[char.prob >= cfg.refine_threshold] = 0
+        seed_dist.append(cv2.distanceTransform(marker, cv2.DIST_L2, 5))
+    distances = np.stack(seed_dist, axis=0)
+    distances = np.where(claimed, distances, np.inf)
+    winner = np.argmin(distances, axis=0)
+    # 只有一個人佔住的像素，仍歸原本那一個人。
+    sole = claimed.sum(axis=0) == 1
+    winner = np.where(sole, np.argmax(claimed, axis=0), winner)
     kept: list[CharacterMask] = []
+    min_area = cfg.min_instance_area_ratio * peak.size * 0.25
     for index, char in enumerate(chars):
         owned = (winner == index) & valid
-        if int(owned.sum()) < cfg.min_instance_area_ratio * peak.size:
+        seeds = _character_seeds(char)
+        owns_seed = _mask_point_hits(owned, seeds)
+        if int(owned.sum()) < min_area and owns_seed == 0:
+            continue
+        if int(owned.sum()) == 0:
             continue
         char.prob = np.where(owned, peak, 0.0).astype(np.float32)
         char.front_score += int(np.count_nonzero(owned & contested))
@@ -1294,6 +1335,7 @@ class _QwenLocator:
             device_map="auto",
             trust_remote_code=True,
             local_files_only=True,
+            use_kernels=False,
         )
         self.processor = AutoProcessor.from_pretrained(
             str(self.model_dir),
@@ -1481,6 +1523,141 @@ def _to_crop_point(
     )
 
 
+def _point_distance(a: tuple[float, float], b: tuple[float, float]) -> float:
+    return float(np.hypot(a[0] - b[0], a[1] - b[1]))
+
+
+def _nearest_distance(point: tuple[float, float], anchors: list[tuple[float, float]]) -> float:
+    if not anchors:
+        return float("inf")
+    return min(_point_distance(point, anchor) for anchor in anchors)
+
+
+def _supplement_positive_points(
+    character: QwenCharacter,
+    others: list[QwenCharacter],
+    cfg: PipelineConfig,
+) -> list[tuple[float, float]]:
+    """Qwen 正點常只落在頭臉。再補框內、且離其他人正點夠遠的身體點。"""
+    positives = list(character.positive)
+    if not positives:
+        return positives
+    other_points = [point for other in others for point in other.positive]
+    bx1, by1, bx2, by2 = character.box
+    candidates: list[tuple[float, float]] = []
+    for y_ratio in (0.34, 0.52, 0.70, 0.86):
+        for x_ratio in (0.32, 0.50, 0.68):
+            candidates.append((bx1 + (bx2 - bx1) * x_ratio, by1 + (by2 - by1) * y_ratio))
+    min_gap = 0.08 * float(np.hypot(bx2 - bx1, by2 - by1))
+    viable: list[tuple[float, float]] = []
+    for point in candidates:
+        if _nearest_distance(point, positives) < min_gap:
+            continue
+        if other_points and _nearest_distance(point, other_points) < min_gap:
+            continue
+        viable.append(point)
+    viable.sort(key=lambda point: _nearest_distance(point, character.positive), reverse=True)
+    positives.extend(viable[: cfg.qwen_sample_points])
+    return positives[: cfg.qwen_max_prompt_points]
+
+
+def _mask_point_hits(mask: np.ndarray, points: list[tuple[float, float]]) -> int:
+    height, width = mask.shape
+    hits = 0
+    for px, py in points:
+        x = int(round(px))
+        y = int(round(py))
+        if 0 <= x < width and 0 <= y < height and bool(mask[y, x]):
+            hits += 1
+    return hits
+
+
+def _box_cover_ratio(mask: np.ndarray, box: tuple[float, float, float, float]) -> float:
+    height, width = mask.shape
+    x1 = max(0, int(round(box[0])))
+    y1 = max(0, int(round(box[1])))
+    x2 = min(width, int(round(box[2])))
+    y2 = min(height, int(round(box[3])))
+    if x2 <= x1 or y2 <= y1:
+        return 0.0
+    region = mask[y1:y2, x1:x2]
+    return float(region.mean()) if region.size else 0.0
+
+
+def _full_mask_from_crop(
+    mask_small: np.ndarray,
+    crop_box: tuple[int, int, int, int],
+    height: int,
+    width: int,
+) -> np.ndarray:
+    x1, y1, x2, y2 = crop_box
+    mask_crop = cv2.resize(
+        mask_small.astype(np.uint8),
+        (x2 - x1, y2 - y1),
+        interpolation=cv2.INTER_NEAREST,
+    ) > 0
+    full = np.zeros((height, width), dtype=bool)
+    full[y1:y2, x1:x2] = mask_crop
+    return full
+
+
+def _select_sam_mask(
+    masks: list[np.ndarray],
+    scores: np.ndarray,
+    crop_box: tuple[int, int, int, int],
+    height: int,
+    width: int,
+    positives: list[tuple[float, float]],
+    foreign: list[tuple[float, float]],
+    box: tuple[float, float, float, float],
+) -> tuple[np.ndarray, float]:
+    """在 SAM 的多張候選裡，優先保留蓋住自己正點、且少吃到別人正點的身體。"""
+    best_mask: np.ndarray | None = None
+    best_score = -1.0
+    best_key: tuple[int, int, float, float] | None = None
+    for mask, score in zip(masks, scores, strict=True):
+        full = _full_mask_from_crop(mask, crop_box, height, width)
+        key = (
+            _mask_point_hits(full, positives),
+            _box_cover_ratio(full, box),
+            -_mask_point_hits(full, foreign),
+            float(score),
+        )
+        if best_key is None or key > best_key:
+            best_key = key
+            best_mask = full
+            best_score = float(score)
+    if best_mask is None:
+        return np.zeros((height, width), dtype=bool), 0.0
+    return best_mask, best_score
+
+
+def _mask_is_weak(
+    mask: np.ndarray,
+    positives: list[tuple[float, float]],
+    box: tuple[float, float, float, float],
+    cfg: PipelineConfig,
+) -> bool:
+    if positives and _mask_point_hits(mask, positives) < len(positives):
+        return True
+    return _box_cover_ratio(mask, box) < cfg.qwen_min_box_cover
+
+
+def _retry_mask_better(
+    current: np.ndarray,
+    candidate: np.ndarray,
+    positives: list[tuple[float, float]],
+    foreign: list[tuple[float, float]],
+    box: tuple[float, float, float, float],
+) -> bool:
+    current_hits = _mask_point_hits(current, positives)
+    candidate_hits = _mask_point_hits(candidate, positives)
+    if candidate_hits != current_hits:
+        return candidate_hits > current_hits
+    # 重疊時正點重試可能暫時吃到別人，後面再用正點距離互斥切開。
+    return _box_cover_ratio(candidate, box) > _box_cover_ratio(current, box) * 1.25
+
+
 def _prompt_points_for_character(
     character: QwenCharacter,
     others: list[QwenCharacter],
@@ -1494,7 +1671,7 @@ def _prompt_points_for_character(
     """組 SAM 正負點。有語意正點就用；否則退回框內幾何採樣。"""
     other_boxes = [item.box for item in others]
     source = "qwen"
-    positives = list(character.positive)
+    positives = _supplement_positive_points(character, others, cfg)
     if not positives:
         source = "geometry"
         sampled = _sample_positive_points(
@@ -1508,6 +1685,7 @@ def _prompt_points_for_character(
         )
         points = list(sampled)
         labels = [1] * len(points)
+        positives = []
     else:
         points = []
         labels = []
@@ -1531,12 +1709,18 @@ def _prompt_points_for_character(
             points = list(sampled)
             labels = [1] * len(points)
 
+    own_anchors = list(character.positive) or [
+        ((character.box[0] + character.box[2]) * 0.5, (character.box[1] + character.box[3]) * 0.5)
+    ]
     negatives: list[tuple[float, float]] = list(character.negative)
     for other in others:
-        if other.positive:
-            negatives.extend(other.positive)
-        else:
-            negatives.append(((other.box[0] + other.box[2]) * 0.5, (other.box[1] + other.box[3]) * 0.5))
+        other_anchors = list(other.positive) or [
+            ((other.box[0] + other.box[2]) * 0.5, (other.box[1] + other.box[3]) * 0.5)
+        ]
+        candidates = list(other.positive) or [other_anchors[0]]
+        for point in candidates:
+            if _nearest_distance(point, other_anchors) <= _nearest_distance(point, own_anchors):
+                negatives.append(point)
     for ex1, ey1, ex2, ey2 in excludes:
         negatives.append(((ex1 + ex2) * 0.5, (ey1 + ey2) * 0.5))
 
@@ -1596,16 +1780,46 @@ def _detect_with_qwen(
             flush=True,
         )
 
+        foreign = [point for other in others for point in other.positive]
         masks, scores = sam.masks(embedding, points, labels, crop_w, crop_h)
-        best = int(np.argmax(scores))
-        mask_small = masks[best].astype(np.uint8)
-        mask_crop = cv2.resize(mask_small, (x2 - x1, y2 - y1), interpolation=cv2.INTER_NEAREST) > 0
-        full = np.zeros((height, width), dtype=np.float32)
-        full[y1:y2, x1:x2] = mask_crop.astype(np.float32)
+        chosen, chosen_score = _select_sam_mask(
+            masks, scores, crop_box, height, width, character.positive or [], foreign, box
+        )
+        if _mask_is_weak(chosen, character.positive, box, cfg):
+            positive_points = [point for point, label in zip(points, labels, strict=True) if label == 1]
+            if positive_points:
+                retry_masks, retry_scores = sam.masks(
+                    embedding,
+                    positive_points,
+                    [1] * len(positive_points),
+                    crop_w,
+                    crop_h,
+                )
+                retry, retry_score = _select_sam_mask(
+                    retry_masks,
+                    retry_scores,
+                    crop_box,
+                    height,
+                    width,
+                    character.positive or [],
+                    foreign,
+                    box,
+                )
+                if _retry_mask_better(chosen, retry, character.positive or [], foreign, box):
+                    chosen, chosen_score = retry, retry_score
+                    print(f"人物 {index + 1} 改用正點重試 SAM", flush=True)
+        full = chosen.astype(np.float32)
         if float(full.mean()) < cfg.min_instance_area_ratio * 0.25:
             print(f"略過過小的 Qwen 框 {index + 1}", flush=True)
             continue
-        detected.append(CharacterMask(score=float(scores[best]), prob=full, box=box))
+        detected.append(
+            CharacterMask(
+                score=chosen_score,
+                prob=full,
+                box=box,
+                seeds=list(character.positive),
+            )
+        )
     if not detected:
         raise SystemExit(f"SAM 沒有從 Qwen 框切出人物。原始回覆：\n{raw}")
     return detected, excludes
@@ -1639,26 +1853,36 @@ def _prepare_characters(
     crop_refine: bool = False,
     allow_overlap_split: bool = True,
 ) -> list[CharacterMask]:
-    substantial = [char for char in detected if float((char.prob >= 0.5).mean()) >= cfg.min_instance_area_ratio]
     if not allow_overlap_split:
-        sources = [(char.score, char.prob >= 0.5, char.prob) for char in substantial]
+        # Mode B 的人數以 Qwen 為準。遮擋人物的可見面積可能低於整圖門檻，不能在這裡丟掉。
+        sources = [
+            (char.score, char.prob >= 0.5, char.prob, char.seeds, char.box)
+            for char in detected
+            if np.any(char.prob >= 0.5)
+        ]
     else:
-        separate = len(substantial) >= 2 and all(
-            _mask_iou(substantial[0].prob >= 0.5, other.prob >= 0.5) < cfg.mask_nms_iou
-            for other in substantial[1:]
-        )
-        if separate:
-            sources = [(char.score, char.prob >= 0.5, char.prob) for char in substantial]
-        elif substantial:
+        substantial = [char for char in detected if float((char.prob >= 0.5).mean()) >= cfg.min_instance_area_ratio]
+        if len(substantial) >= 2:
+            sources = [
+                (char.score, char.prob >= 0.5, char.prob, char.seeds, char.box) for char in substantial
+            ]
+        elif substantial and cfg.enable_overlap_split:
             regions = _split_overlapping(substantial[0].prob, rgb, cfg, metrics)
-            sources = [(substantial[0].score, region, substantial[0].prob) for region in regions]
+            sources = [
+                (substantial[0].score, region, substantial[0].prob, substantial[0].seeds, substantial[0].box)
+                for region in regions
+            ]
+        elif substantial:
+            sources = [
+                (char.score, char.prob >= 0.5, char.prob, char.seeds, char.box) for char in substantial
+            ]
         else:
             return []
     if not sources:
         return []
 
     refined: list[CharacterMask] = []
-    for index, (score, region, guide) in enumerate(sources, start=1):
+    for index, (score, region, guide, seeds, box) in enumerate(sources, start=1):
         print(f"精修 {index}/{len(sources)}", flush=True)
         filled = _fill_holes(region.astype(bool), metrics.hole_fill_max_area)
         if crop_refine:
@@ -1669,7 +1893,15 @@ def _prepare_characters(
         allow = cv2.dilate(filled.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
         prob = np.where(allow, np.maximum(prob, filled.astype(np.float32)), 0.0)
         front = int(guide[filled].mean() * 1000) if int(filled.sum()) else 0
-        refined.append(CharacterMask(score=score, prob=prob.astype(np.float32), front_score=front))
+        refined.append(
+            CharacterMask(
+                score=score,
+                prob=prob.astype(np.float32),
+                box=box,
+                front_score=front,
+                seeds=list(seeds),
+            )
+        )
     return refined
 
 

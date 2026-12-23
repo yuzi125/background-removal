@@ -1,3 +1,4 @@
+.venv\Scripts\activate.ps1
 python .\remove_bg.py
 python .\split_layers.py
 python .\split_layers_ab_v2.py --mode a
