@@ -9,8 +9,9 @@
 用法（PowerShell）::
 
     python split_layers_ab_v2.py
-    python split_layers_ab_v2.py  --mode a 
-    python split_layers_ab_v2.py  --mode b 
+    python split_layers_ab_v2.py --mode a
+    python split_layers_ab_v2.py --mode b
+    python split_layers_ab_v2.py --mode b --preserve-original
 """
 
 from __future__ import annotations
@@ -167,6 +168,7 @@ class PipelineConfig(BaseModel):
     alpha_low: int = Field(default=16, ge=0, le=255)
     alpha_high: int = Field(default=230, ge=0, le=255)
     inpaint_radius: int = Field(default=3, ge=1)
+    preserve_original: bool = False
 
     # Qwen3-VL / SAM 2 裁切參數
     qwen_min_pixels: int = 256 * 32 * 32
@@ -742,14 +744,61 @@ def _inpaint_background(
     return Image.fromarray(np.dstack([plate, alpha]), mode="RGBA")
 
 
-def _save_psd(path: Path, layers: list[tuple[str, Image.Image]]) -> None:
+def _preserve_layers(
+    source: Image.Image,
+    characters: list[CharacterMask],
+) -> tuple[Image.Image, list[Image.Image]]:
+    """用互斥歸屬拆原圖 RGBA；分割機率不充當輸出 alpha。"""
+    rgba = np.asarray(source)
+    owners = np.zeros(rgba.shape[:2], dtype=np.int32)
+    # 輸入由下到上；萬一後處理留下重疊，保留最上層，避免重複套用 alpha。
+    for index, character in enumerate(characters, start=1):
+        owners[character.prob > 0] = index
+
+    def layer(index: int) -> Image.Image:
+        pixels = np.where((owners == index)[..., None], rgba, np.uint8(0))
+        return Image.fromarray(pixels)
+
+    return layer(0), [layer(index) for index in range(1, len(characters) + 1)]
+
+
+def _log_preserved_composite(
+    source: Image.Image,
+    layers: list[tuple[str, Image.Image]],
+) -> None:
+    composite = Image.new("RGBA", source.size)
+    for _, layer in layers:
+        composite.alpha_composite(layer)
+    original = np.asarray(source)
+    result = np.asarray(composite)
+    alpha_diff = original[..., 3] != result[..., 3]
+    rgb_diff = np.any(original[..., :3] != result[..., :3], axis=2)
+    different = np.count_nonzero(alpha_diff | (rgb_diff & (original[..., 3] > 0)))
+    print(f"保真圖層疊回原圖：差異 {different} / {alpha_diff.size} 像素（不比較全透明 RGB）")
+
+
+def _save_psd(
+    path: Path,
+    layers: list[tuple[str, Image.Image]],
+    *,
+    original: Image.Image | None = None,
+) -> None:
     from psd_tools import PSDImage
 
-    width, height = layers[0][1].size
-    psd = PSDImage.new(mode="RGBA", size=(width, height))
+    preview = original
+    if preview is not None and preview.getchannel("A").getextrema()[0] == 255:
+        preview = None
+    if preview is None:
+        psd = PSDImage.new(mode="RGBA", size=layers[0][1].size)
+    else:
+        psd = PSDImage.frompil(preview)
     for name, image in layers:
         layer = psd.create_pixel_layer(image.convert("RGBA"), name="layer")
         layer.name = name
+    if preview is not None:
+        # PSD 規格：負的圖層數表示第一個合成 alpha 通道為畫布透明度。
+        info = psd._record.layer_and_mask_information.layer_info
+        info.layer_count = -len(layers)
     path.parent.mkdir(parents=True, exist_ok=True)
     psd.save(path)
 
@@ -769,8 +818,15 @@ def _save_clip(psd_path: Path, clip_path: Path) -> list[str]:
     return []
 
 
-def _default_psd(src: Path, mode: str = "a") -> Path:
+def _default_psd(
+    src: Path,
+    mode: str = "a",
+    *,
+    preserve_original: bool = False,
+) -> Path:
     suffix = "" if mode == "a" else "_b"
+    if preserve_original:
+        suffix += "_preserve"
     return ROOT / "output" / f"{src.stem}{suffix}.psd"
 
 
@@ -2241,7 +2297,9 @@ def _apply_exclude_boxes(
 
 def split_image(job: SplitJob) -> tuple[Path, Path | None, list[CharacterMask]]:
     cfg = job.config
-    image = Image.open(job.input_path).convert("RGB")
+    with Image.open(job.input_path) as source:
+        image = source.convert("RGB")
+        original = source.convert("RGBA") if cfg.preserve_original else None
     rgb = np.asarray(image)
     metrics = ScaleMetrics.from_shape(image.height, image.width, cfg)
 
@@ -2292,43 +2350,27 @@ def split_image(job: SplitJob) -> tuple[Path, Path | None, list[CharacterMask]]:
     if not ordered:
         raise SystemExit("沒有分離出人物")
 
-    characters = [_cutout(rgb, char.prob, cfg) for char in ordered]
+    if original is not None:
+        background, characters = _preserve_layers(original, ordered)
+    else:
+        characters = [_cutout(rgb, char.prob, cfg) for char in ordered]
+        alphas = [np.asarray(cut.getchannel("A")) for cut in characters]
+        background = _inpaint_background(rgb, alphas, cfg, metrics)
+    layers = [("背景", background)]
     for char, cut in zip(ordered, characters, strict=True):
         char.image = cut
-    background = _inpaint_background(rgb, [np.asarray(cut.getchannel("A")) for cut in characters], cfg, metrics)
-    layers: list[tuple[str, Image.Image]] = [
-        ("背景", background),
-        *[(char.name, char.image) for char in ordered if char.image is not None],
-    ]
-    _save_psd(job.output_psd, layers)
+        layers.append((char.name, cut))
+    _save_psd(job.output_psd, layers, original=original)
 
     folder = job.output_psd.parent / job.output_psd.stem
     folder.mkdir(parents=True, exist_ok=True)
     for name, layer in layers:
         layer.save(folder / f"{name}.png")
 
-    outside = np.ones(rgb.shape[:2], dtype=bool)
-    opaque_error = []
-    for cut in characters:
-        alpha = np.asarray(cut.getchannel("A"))
-        opaque = alpha >= cfg.alpha_high
-        if int(opaque.sum()) == 0:
-            continue
-        color = np.asarray(cut)[..., :3]
-        opaque_error.append(float(np.abs(color[opaque].astype(np.int16) - rgb[opaque].astype(np.int16)).mean()))
-        outside &= alpha <= cfg.alpha_low
-    bg_rgb = np.asarray(background)[..., :3]
-    outside_error = (
-        float(np.abs(bg_rgb[outside].astype(np.int16) - rgb[outside].astype(np.int16)).mean())
-        if int(outside.sum())
-        else 0.0
-    )
-    covered = float((foreground > 128).mean())
-    owned = float((np.maximum.reduce([np.asarray(cut.getchannel("A")) for cut in characters]) > cfg.alpha_low).mean())
-    print(f"前景占比 {covered:.1%}，人物圖層占比 {owned:.1%}")
-    if opaque_error:
-        print(f"人物不透明區與原圖平均差 {sum(opaque_error) / len(opaque_error):.2f}")
-    print(f"背景未遮區與原圖平均差 {outside_error:.2f}")
+    if original is not None:
+        _log_preserved_composite(original, layers)
+    else:
+        _log_legacy_quality(rgb, foreground, background, characters, cfg)
     for char in ordered:
         print(f"{char.name} 分數 {char.score:.2f} 框 {tuple(int(v) for v in char.box)} 前層像素 {char.front_score}")
 
@@ -2346,6 +2388,38 @@ def split_image(job: SplitJob) -> tuple[Path, Path | None, list[CharacterMask]]:
     print(f"輸出 {job.output_psd}")
     print(f"輸出 {clip_path}")
     return job.output_psd, clip_path, ordered
+
+
+def _log_legacy_quality(
+    rgb: np.ndarray,
+    foreground: np.ndarray,
+    background: Image.Image,
+    characters: list[Image.Image],
+    cfg: PipelineConfig,
+) -> None:
+    outside = np.ones(rgb.shape[:2], dtype=bool)
+    opaque_error = []
+    alphas = [np.asarray(cut.getchannel("A")) for cut in characters]
+    for cut, alpha in zip(characters, alphas, strict=True):
+        opaque = alpha >= cfg.alpha_high
+        if int(opaque.sum()) == 0:
+            continue
+        color = np.asarray(cut)[..., :3]
+        errors = color[opaque].astype(np.int16) - rgb[opaque].astype(np.int16)
+        opaque_error.append(float(np.abs(errors).mean()))
+        outside &= alpha <= cfg.alpha_low
+    bg_rgb = np.asarray(background)[..., :3]
+    outside_error = (
+        float(np.abs(bg_rgb[outside].astype(np.int16) - rgb[outside].astype(np.int16)).mean())
+        if int(outside.sum())
+        else 0.0
+    )
+    covered = float((foreground > 128).mean())
+    owned = float((np.maximum.reduce(alphas) > cfg.alpha_low).mean())
+    print(f"前景占比 {covered:.1%}，人物圖層占比 {owned:.1%}")
+    if opaque_error:
+        print(f"人物不透明區與原圖平均差 {sum(opaque_error) / len(opaque_error):.2f}")
+    print(f"背景未遮區與原圖平均差 {outside_error:.2f}")
 
 
 def _load_config(args: argparse.Namespace) -> PipelineConfig:
@@ -2367,6 +2441,8 @@ def _load_config(args: argparse.Namespace) -> PipelineConfig:
         data["enable_hand_fix"] = True
     if args.enable_legacy_patches:
         data["enable_legacy_patches"] = True
+    if args.preserve_original:
+        data["preserve_original"] = True
     return PipelineConfig(**data)
 
 
@@ -2388,6 +2464,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--enable-hand-fix", action="store_true", help="啟用 SAM 2 手部袖口投票補正")
     parser.add_argument("--enable-legacy-patches", action="store_true", help="啟用舊版特定圖補丁（如粉紅角落框移除）")
     parser.add_argument(
+        "--preserve-original",
+        action="store_true",
+        help="保留原圖 RGBA，只分配像素；不重畫邊緣，背景遮擋處留透明",
+    )
+    parser.add_argument(
         "--mode",
         choices=("a", "b", "ai"),
         default="a",
@@ -2408,7 +2489,9 @@ def main(argv: list[str] | None = None) -> int:
     failed = False
     for src in sources:
         print(f"處理 {src.name}", flush=True)
-        output = args.output if args.output is not None else _default_psd(src, mode)
+        output = args.output if args.output is not None else _default_psd(
+            src, mode, preserve_original=cfg.preserve_original,
+        )
         try:
             job = SplitJob(
                 input_path=src,

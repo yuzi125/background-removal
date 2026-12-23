@@ -7,5 +7,13 @@ python .\split_layers_ab_v2.py --mode b
 # 以上指令都不帶檔名，預設讀 data 資料夾內全部圖片（含子資料夾）。
 # 有 GPU 與 Qwen 權重時用 --mode b。
 
+# 原圖保真：不做人物去溢色、不補畫背景；被人物遮住的背景留透明。
+python .\split_layers_ab_v2.py --mode a --preserve-original
+python .\split_layers_ab_v2.py --mode b --preserve-original
+# A 可用 CPU 跑，但仍需分割權重；本選項只切換輸出，不改變模型需求。
+# 輸出：output\<stem>_preserve.*（A）或 output\<stem>_b_preserve.*（B）。
+# PNG 圖層放在同名資料夾，可看日誌「保真圖層疊回原圖」的像素差異。
+# JSON profile 也可設 "preserve_original": true。
+
 # Mode B 權重之後再下載，現在不要下：
 # huggingface-cli download huihui-ai/Huihui-Qwen3-VL-8B-Instruct-abliterated --local-dir models\qwen3-vl-8b-uncensored
