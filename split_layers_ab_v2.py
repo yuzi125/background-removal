@@ -60,7 +60,7 @@ import numpy as np
 from onnxruntime import InferenceSession, SessionOptions
 from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from remove_bg import defringe, harden_alpha, iter_inputs
+from remove_bg import harden_alpha, iter_inputs
 
 # ---------------------------------------------------------------------------
 # 模型規格常數（與 ONNX 權重架構綁定，不宜更動）
@@ -91,8 +91,9 @@ QWEN_PROMPT = (
     "Locate every anime or illustration character in this image, "
     "and also locate non-character foreground distractions to exclude "
     "(such as speech bubbles, sound-effect text, or floating icons). "
-    "For each character, give positive points on visible body parts "
-    "(head, torso, and a visible hand if present) and negative points "
+    "For each character, give up to three positive points on visible body parts. "
+    "Put the head point first if visible, otherwise start with a distinctive visible part. "
+    "Also give negative points "
     "on other characters or excluded objects that overlap this character. "
     "Return ONLY a JSON object in this exact format: "
     '{"characters": [{"bbox_2d": [x1, y1, x2, y2], "label": "short description", '
@@ -124,6 +125,7 @@ class PipelineConfig(BaseModel):
     low_score_min_area_ratio: float = Field(default=0.05, ge=0.0, le=1.0)
     low_score_min_inside: float = Field(default=0.85, ge=0.0, le=1.0)
     large_residual_area_ratio: float = Field(default=0.08, ge=0.0, le=1.0)
+    residual_reach_ratio: float = Field(default=0.15, ge=0.0, le=1.0)
 
     # 後處理開關（特定場景補丁預設關閉，提高泛用性）
     enable_overlap_split: bool = True
@@ -718,28 +720,78 @@ def _assign_exclusive(chars: list[CharacterMask], cfg: PipelineConfig) -> list[C
     return sorted(kept, key=lambda char: (char.front_score, -int((char.prob > 0).sum())))
 
 
+def _recover_unassigned_foreground(
+    chars: list[CharacterMask],
+    foreground: np.ndarray,
+    cfg: PipelineConfig,
+) -> int:
+    """沿已分好的遮罩或語意正點，找回未分配的可見前景。"""
+    height, width = foreground.shape
+    unassigned = foreground > 128
+    for char in chars:
+        unassigned &= char.prob == 0
+    if not np.any(unassigned) or not cfg.residual_reach_ratio:
+        return 0
+
+    count, labels = cv2.connectedComponents(unassigned.astype(np.uint8), connectivity=8)
+    nearest = np.full(foreground.shape, np.inf, dtype=np.float32)
+    owners = np.zeros(foreground.shape, dtype=np.int32)
+    kernel = np.ones((3, 3), dtype=np.uint8)
+    for index, char in enumerate(chars, start=1):
+        body = (char.prob > 0).astype(np.uint8)
+        if not np.any(body):
+            continue
+        # 只接受與本層相接，或有本人的 Qwen 正點佐證的連通區。
+        touch = cv2.dilate(body, kernel) != 0
+        supported = np.zeros(count, dtype=bool)
+        supported[labels[touch]] = True
+        for px, py in char.seeds:
+            x, y = round(px), round(py)
+            if 0 <= x < width and 0 <= y < height and labels[y, x] != 0:
+                supported[labels[y, x]] = True
+                body[y, x] = 1
+        supported[0] = False
+        if not np.any(supported):
+            continue
+
+        x1, y1, x2, y2 = char.box
+        reach = max(math.sqrt(2), cfg.residual_reach_ratio * math.hypot(
+            x2 - x1 + 1, y2 - y1 + 1,
+        ))
+        distance = cv2.distanceTransform(1 - body, cv2.DIST_L2, cv2.DIST_MASK_5)
+        take = supported[labels] & (distance <= reach) & (distance < nearest)
+        owners[take] = index
+        nearest[take] = distance[take]
+
+    for index, char in enumerate(chars, start=1):
+        take = owners == index
+        char.prob[take] = foreground[take].astype(np.float32) / 255.0
+    return int(np.count_nonzero(owners))
+
+
 def _cutout(rgb: np.ndarray, prob: np.ndarray, cfg: PipelineConfig) -> Image.Image:
     alpha = np.clip(prob * 255.0, 0, 255).astype(np.uint8)
     alpha = harden_alpha(alpha, cfg.alpha_low, cfg.alpha_high)
-    color = defringe(rgb, alpha)
-    return Image.fromarray(np.dstack([color, alpha]), mode="RGBA")
+    # 半透明邊緣下方保留原圖色；疊回時上層也必須用同一個 RGB。
+    return Image.fromarray(np.dstack([rgb, alpha]), mode="RGBA")
 
 
 def _inpaint_background(
     rgb: np.ndarray,
     alphas: list[np.ndarray],
     cfg: PipelineConfig,
-    metrics: ScaleMetrics,
 ) -> Image.Image:
-    if not alphas:
-        plate = rgb
-    else:
-        union = np.zeros(rgb.shape[:2], dtype=np.uint8)
-        for alpha in alphas:
-            union = np.maximum(union, (alpha > cfg.alpha_low).astype(np.uint8))
-        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (metrics.small_kernel, metrics.small_kernel))
-        union = cv2.dilate(union, kernel, iterations=2)
-        plate = cv2.inpaint(rgb, union * 255, cfg.inpaint_radius, cv2.INPAINT_TELEA)
+    covered = np.zeros(rgb.shape[:2], dtype=bool)
+    for alpha in alphas:
+        covered |= alpha == 255
+    if np.all(covered):
+        # 全張都被遮住，沒有任何可供補背景的原始像素。
+        return Image.new("RGBA", (rgb.shape[1], rgb.shape[0]))
+    plate = rgb
+    if np.any(covered):
+        mask = covered.astype(np.uint8)
+        filled = cv2.inpaint(rgb, mask, cfg.inpaint_radius, cv2.INPAINT_TELEA)
+        plate = np.where(covered[..., None], filled, rgb)
     alpha = np.full(rgb.shape[:2], 255, dtype=np.uint8)
     return Image.fromarray(np.dstack([plate, alpha]), mode="RGBA")
 
@@ -762,9 +814,11 @@ def _preserve_layers(
     return layer(0), [layer(index) for index in range(1, len(characters) + 1)]
 
 
-def _log_preserved_composite(
+def _log_composite(
     source: Image.Image,
     layers: list[tuple[str, Image.Image]],
+    *,
+    preserve_original: bool,
 ) -> None:
     composite = Image.new("RGBA", source.size)
     for _, layer in layers:
@@ -774,7 +828,8 @@ def _log_preserved_composite(
     alpha_diff = original[..., 3] != result[..., 3]
     rgb_diff = np.any(original[..., :3] != result[..., :3], axis=2)
     different = np.count_nonzero(alpha_diff | (rgb_diff & (original[..., 3] > 0)))
-    print(f"保真圖層疊回原圖：差異 {different} / {alpha_diff.size} 像素（不比較全透明 RGB）")
+    label = "保真圖層" if preserve_original else "圖層"
+    print(f"{label}疊回原圖：差異 {different} / {alpha_diff.size} 像素（不比較全透明 RGB）")
 
 
 def _save_psd(
@@ -1666,19 +1721,30 @@ def _select_sam_mask(
     positives: list[tuple[float, float]],
     foreign: list[tuple[float, float]],
     box: tuple[float, float, float, float],
+    *,
+    foreign_identities: list[tuple[float, float]] | None = None,
+    min_box_cover: float = 0.0,
 ) -> tuple[np.ndarray, float]:
     """在 SAM 的多張候選裡，優先保留蓋住自己正點、且少吃到別人正點的身體。"""
     best_mask: np.ndarray | None = None
     best_score = -1.0
-    best_key: tuple[int, int, float, float] | None = None
+    best_key: tuple[float, ...] | None = None
     for mask, score in zip(masks, scores, strict=True):
         full = _full_mask_from_crop(mask, crop_box, height, width)
-        key = (
-            _mask_point_hits(full, positives),
-            _box_cover_ratio(full, box),
-            -_mask_point_hits(full, foreign),
-            float(score),
-        )
+        coverage = _box_cover_ratio(full, box)
+        own_hits = _mask_point_hits(full, positives)
+        if foreign_identities and positives:
+            # 身體點可能落到前方的人身上；重疊時先守住識別點。
+            key = (
+                _mask_point_hits(full, positives[:1]),
+                coverage >= min_box_cover,
+                -_mask_point_hits(full, foreign_identities),
+                float(score),
+                own_hits,
+                coverage,
+            )
+        else:
+            key = (own_hits, coverage, -_mask_point_hits(full, foreign), float(score))
         if best_key is None or key > best_key:
             best_key = key
             best_mask = full
@@ -1712,6 +1778,60 @@ def _retry_mask_better(
         return candidate_hits > current_hits
     # 重疊時正點重試可能暫時吃到別人，後面再用正點距離互斥切開。
     return _box_cover_ratio(candidate, box) > _box_cover_ratio(current, box) * 1.25
+
+
+def _identity_support_points(
+    character: QwenCharacter,
+    others: list[QwenCharacter],
+) -> list[tuple[float, float]]:
+    if not character.positive:
+        return []
+    identity, *body = character.positive
+    trusted = [identity]
+    for point in body:
+        x, y = point
+        own_distance = _point_distance(point, identity)
+        if any(
+            other.positive
+            and other.box[0] <= x < other.box[2]
+            and other.box[1] <= y < other.box[3]
+            and _point_distance(point, other.positive[0]) <= own_distance
+            for other in others
+        ):
+            continue
+        trusted.append(point)
+    return trusted
+
+
+def _crowded_sam_prompts(
+    character: QwenCharacter,
+    others: list[QwenCharacter],
+    excludes: list[tuple[float, float, float, float]],
+    crop_box: tuple[int, int, int, int],
+    scale: float,
+    crop_w: int,
+    crop_h: int,
+    cfg: PipelineConfig,
+) -> tuple[
+    list[tuple[float, float]], list[tuple[float, float]], list[tuple[int, int]],
+    list[tuple[int, int]],
+]:
+    def mapped_points(points: list[tuple[float, float]]) -> list[tuple[int, int]]:
+        mapped = (_to_crop_point(*point, crop_box, scale, crop_w, crop_h) for point in points)
+        return list(dict.fromkeys(point for point in mapped if point is not None))
+
+    identities = [
+        other.positive[0] for other in others
+        if other.positive and mapped_points(other.positive[:1])
+    ]
+    if not identities or not mapped_points(character.positive[:1]):
+        return [], character.positive, [], []
+
+    trusted = _identity_support_points(character, others)
+    positive = mapped_points(trusted)
+    exclusions = [((x1 + x2) / 2, (y1 + y2) / 2) for x1, y1, x2, y2 in excludes]
+    negative = mapped_points([*character.negative, *identities, *exclusions])
+    return identities, trusted, positive, negative[:cfg.qwen_max_prompt_points]
 
 
 def _prompt_points_for_character(
@@ -1838,11 +1958,38 @@ def _detect_with_qwen(
 
         foreign = [point for other in others for point in other.positive]
         masks, scores = sam.masks(embedding, points, labels, crop_w, crop_h)
-        chosen, chosen_score = _select_sam_mask(
-            masks, scores, crop_box, height, width, character.positive or [], foreign, box
+        identities, trusted, identity_points, identity_negatives = _crowded_sam_prompts(
+            character, others, excludes, crop_box, scale, crop_w, crop_h, cfg,
         )
-        if _mask_is_weak(chosen, character.positive, box, cfg):
-            positive_points = [point for point, label in zip(points, labels, strict=True) if label == 1]
+        positive_points = [point for point, label in zip(points, labels, strict=True) if label]
+        if identities:
+            # 同一裁切共享 encoder，評估原提示、放寬負點與去掉可疑身體點。
+            score_groups = [scores]
+            tried = {(tuple(points), tuple(labels))}
+            prompts = [
+                (positive_points, []),
+                (identity_points, identity_negatives),
+                (identity_points[:1], identity_negatives),
+            ]
+            for positive, negative in prompts:
+                negative = [point for point in negative if point not in positive]
+                trial_points = positive + negative
+                trial_labels = [1] * len(positive) + [0] * len(negative)
+                trial = (tuple(trial_points), tuple(trial_labels))
+                if trial in tried:
+                    continue
+                tried.add(trial)
+                trial_masks, trial_scores = sam.masks(
+                    embedding, trial_points, trial_labels, crop_w, crop_h,
+                )
+                masks.extend(trial_masks)
+                score_groups.append(trial_scores)
+            scores = np.concatenate(score_groups)
+        chosen, chosen_score = _select_sam_mask(
+            masks, scores, crop_box, height, width, trusted, foreign, box,
+            foreign_identities=identities, min_box_cover=cfg.qwen_min_box_cover,
+        )
+        if not identities and _mask_is_weak(chosen, character.positive, box, cfg):
             if positive_points:
                 retry_masks, retry_scores = sam.masks(
                     embedding,
@@ -1873,7 +2020,7 @@ def _detect_with_qwen(
                 score=chosen_score,
                 prob=full,
                 box=box,
-                seeds=list(character.positive),
+                seeds=list(trusted),
             )
         )
     if not detected:
@@ -2339,8 +2486,9 @@ def split_image(job: SplitJob) -> tuple[Path, Path | None, list[CharacterMask]]:
         print(f"粗分割 {len(detected)} 人", flush=True)
         refined = _prepare_characters(image, rgb, detected, segmenter, cfg, metrics)
 
-    print("對齊前景殘差", flush=True)
-    refined = _absorb_residual(refined, foreground, image, segmenter, cfg, metrics)
+    if job.mode == "a":
+        print("檢查遺漏實例", flush=True)
+        refined = _absorb_residual(refined, foreground, image, segmenter, cfg, metrics)
     ordered = _assign_exclusive(refined, cfg)
 
     if job.mode != "b" and (cfg.enable_limb_fix or cfg.enable_hand_fix):
@@ -2350,12 +2498,17 @@ def split_image(job: SplitJob) -> tuple[Path, Path | None, list[CharacterMask]]:
     if not ordered:
         raise SystemExit("沒有分離出人物")
 
+    recovered = _recover_unassigned_foreground(ordered, foreground, cfg)
+    if recovered:
+        _refresh_boxes(ordered, cfg.refine_threshold)
+    print(f"補回未分配前景 {recovered} 像素", flush=True)
+
     if original is not None:
         background, characters = _preserve_layers(original, ordered)
     else:
         characters = [_cutout(rgb, char.prob, cfg) for char in ordered]
         alphas = [np.asarray(cut.getchannel("A")) for cut in characters]
-        background = _inpaint_background(rgb, alphas, cfg, metrics)
+        background = _inpaint_background(rgb, alphas, cfg)
     layers = [("背景", background)]
     for char, cut in zip(ordered, characters, strict=True):
         char.image = cut
@@ -2367,10 +2520,9 @@ def split_image(job: SplitJob) -> tuple[Path, Path | None, list[CharacterMask]]:
     for name, layer in layers:
         layer.save(folder / f"{name}.png")
 
-    if original is not None:
-        _log_preserved_composite(original, layers)
-    else:
-        _log_legacy_quality(rgb, foreground, background, characters, cfg)
+    source_rgba = original if original is not None else image.convert("RGBA")
+    _log_composite(source_rgba, layers, preserve_original=original is not None)
+    _log_layer_quality(rgb, foreground, background, characters)
     for char in ordered:
         print(f"{char.name} 分數 {char.score:.2f} 框 {tuple(int(v) for v in char.box)} 前層像素 {char.front_score}")
 
@@ -2390,33 +2542,32 @@ def split_image(job: SplitJob) -> tuple[Path, Path | None, list[CharacterMask]]:
     return job.output_psd, clip_path, ordered
 
 
-def _log_legacy_quality(
+def _log_layer_quality(
     rgb: np.ndarray,
     foreground: np.ndarray,
     background: Image.Image,
     characters: list[Image.Image],
-    cfg: PipelineConfig,
 ) -> None:
     outside = np.ones(rgb.shape[:2], dtype=bool)
     opaque_error = []
     alphas = [np.asarray(cut.getchannel("A")) for cut in characters]
     for cut, alpha in zip(characters, alphas, strict=True):
-        opaque = alpha >= cfg.alpha_high
+        outside &= alpha == 0
+        opaque = alpha == 255
         if int(opaque.sum()) == 0:
             continue
         color = np.asarray(cut)[..., :3]
         errors = color[opaque].astype(np.int16) - rgb[opaque].astype(np.int16)
         opaque_error.append(float(np.abs(errors).mean()))
-        outside &= alpha <= cfg.alpha_low
     bg_rgb = np.asarray(background)[..., :3]
     outside_error = (
         float(np.abs(bg_rgb[outside].astype(np.int16) - rgb[outside].astype(np.int16)).mean())
         if int(outside.sum())
         else 0.0
     )
-    covered = float((foreground > 128).mean())
-    owned = float((np.maximum.reduce(alphas) > cfg.alpha_low).mean())
-    print(f"前景占比 {covered:.1%}，人物圖層占比 {owned:.1%}")
+    visible_fg = foreground > 128
+    print(f"前景占比 {visible_fg.mean():.1%}，人物圖層占比 {(~outside).mean():.1%}")
+    print(f"前景未分配像素 {np.count_nonzero(visible_fg & outside)} / {np.count_nonzero(visible_fg)}")
     if opaque_error:
         print(f"人物不透明區與原圖平均差 {sum(opaque_error) / len(opaque_error):.2f}")
     print(f"背景未遮區與原圖平均差 {outside_error:.2f}")
