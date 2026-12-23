@@ -1,10 +1,16 @@
-"""split_layers 的 A/B 實驗版：模式 A 走既有分割，模式 B 用本機 uncensored Qwen3-VL 定位人物。
+"""split_layers 的泛用化 A/B 實驗版（v2）：
+- 集中管理設定（Pydantic PipelineConfig），支援 --profile 載入 JSON 設定檔。
+- 所有後處理門檻改以影像對角線 / 面積比例換算，不再寫死絕對像素值。
+- 針對特定圖片的啟發式補丁預設關閉，可透過 CLI flag 開啟。
+- Mode B（本機 uncensored Qwen3-VL + SAM 2）支援同時回傳排除框（exclude，如對話框/音效字），
+  並從前景遮罩扣除，取代寫死的角落粉紅框移除規則。
+- 全流程重用單一 SAM 2 實例，避免重複載入模型。
 
-原檔 split_layers.py 不改。Mode B 只從本機載入權重，不會自動下載 Qwen。用法（PowerShell）::
+用法（PowerShell）::
 
-    python split_layers_ab.py
-    python split_layers_ab.py data\\images.jpg --mode a -o output\\ab_a.psd
-    python split_layers_ab.py data\\images.jpg --mode b -o output\\ab_b.psd
+    python split_layers_ab_v2.py
+    python split_layers_ab_v2.py  --mode a 
+    python split_layers_ab_v2.py  --mode b 
 """
 
 from __future__ import annotations
@@ -12,11 +18,13 @@ from __future__ import annotations
 import argparse
 import gc
 import json
+import math
 import os
 import re
 import subprocess
 import sys
 import urllib.request
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -53,6 +61,9 @@ from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from remove_bg import defringe, harden_alpha, iter_inputs
 
+# ---------------------------------------------------------------------------
+# 模型規格常數（與 ONNX 權重架構綁定，不宜更動）
+# ---------------------------------------------------------------------------
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 MODEL_DIR = ROOT / "models"
 SEG_NAME = "anime_segmentor_rtmdet_e60_simplified.onnx"
@@ -66,63 +77,144 @@ REFINE_URL = (
     f"/resolve/main/{REFINE_NAME}"
 )
 STRIDES = (8, 16, 32)
-SCORE_THRESHOLD = 0.3
-REFINE_THRESHOLD = 0.3
-BOX_NMS_IOU = 0.8
-MASK_NMS_IOU = 0.5
-MAX_CANDIDATES = 20
-MIN_INSTANCE_AREA = 0.015
-# 非典型畫風（手繪、厚塗）的分數常落在 0.1 上下；低分候選要再經前景驗證才收。
-LOW_SCORE_FLOOR = 0.08
-LOW_SCORE_MIN_AREA = 0.05
-LOW_SCORE_MIN_INSIDE = 0.85
-LARGE_RESIDUAL_AREA = 0.08
 SAM_ENCODER_NAME = "sam2_hiera_tiny.encoder.onnx"
 SAM_DECODER_NAME = "sam2_hiera_tiny.decoder.onnx"
 SAM_URL = "https://huggingface.co/vietanhdev/segment-anything-2-onnx-models/resolve/main"
 SAM_SIZE = 1024
 SAM_MEAN = np.array([0.485, 0.456, 0.406], np.float32)
 SAM_STD = np.array([0.229, 0.224, 0.225], np.float32)
-# 點提示遮罩要蓋住自己的衣服核心、避開對方核心，再只搬顏色相近的越界像素。
-LIMB_LAB_MATCH = 22.0
-LIMB_MIN_GAIN = 800
-LIMB_SCORE_MIN = 0.35
-LIMB_OWN_COVER = 0.40
-LIMB_OTHER_COVER = 0.15
-LIMB_CORE_RADIUS = 24
-LIMB_ANCHOR_SHARE = 0.55
-HAND_GAP_AREA = 300
-OUTLINE_LIGHTNESS = 100.0
-OUTLINE_REACH = 3
-HAND_MIN_AREA = 0.002
-HAND_MAX_AREA = 0.03
-HAND_MIN_LIGHTNESS = 185.0
-HAND_SCORE_MIN = 0.85
-HAND_PALM_RATIO = 0.16
-HAND_FINGER_SHARE = 0.10
-HAND_WRIST_COS = 0.7
-HAND_WRIST_MATCH = 30.0
-HAND_MIN_VOTES = 60
-HAND_VOTE_SHARE = 0.55
-ALPHA_LOW = 16
-ALPHA_HIGH = 230
+
 QWEN_HF_ID = "huihui-ai/Huihui-Qwen3-VL-8B-Instruct-abliterated"
 QWEN_DIR_NAME = "qwen3-vl-8b-uncensored"
-QWEN_MIN_PIXELS = 256 * 32 * 32
-QWEN_MAX_PIXELS = 1280 * 32 * 32
-QWEN_MAX_NEW_TOKENS = 1024
-CROP_PAD_RATIO = 0.10
-CROP_MAX_SIDE = 1024
-QWEN_MIN_BOX_AREA = 0.008
 QWEN_PROMPT = (
-    "Locate every anime or illustration character in this image. "
-    "Return only a JSON array. Each item must be "
-    '{"bbox_2d": [x1, y1, x2, y2], "label": "short description"}. '
+    "Locate every anime or illustration character in this image, "
+    "and also locate non-character foreground distractions to exclude "
+    "(such as speech bubbles, sound-effect text, or floating icons). "
+    "Return ONLY a JSON object in this exact format: "
+    '{"characters": [{"bbox_2d": [x1, y1, x2, y2], "label": "short description"}], '
+    '"exclude": [{"bbox_2d": [x1, y1, x2, y2], "label": "type"}]}. '
     "bbox_2d uses relative coordinates in [0, 1000], "
     "x1 y1 is top-left and x2 y2 is bottom-right. "
-    "Do not include speech bubbles, weapons alone, or background buildings. "
     "No markdown, no explanation."
 )
+
+
+# ---------------------------------------------------------------------------
+# 集中式設定（支援比例尺正規化與 JSON Profile）
+# ---------------------------------------------------------------------------
+class PipelineConfig(BaseModel):
+    """所有可調參數的集中管理，優先使用比例而非絕對像素。"""
+
+    # 偵測與精修門檻
+    score_threshold: float = Field(default=0.30, ge=0.0, le=1.0)
+    refine_threshold: float = Field(default=0.30, ge=0.0, le=1.0)
+    box_nms_iou: float = Field(default=0.80, ge=0.0, le=1.0)
+    mask_nms_iou: float = Field(default=0.50, ge=0.0, le=1.0)
+    max_candidates: int = Field(default=20, ge=1)
+    min_instance_area_ratio: float = Field(default=0.015, ge=0.0, le=1.0)
+
+    # 非典型畫風低分驗證
+    low_score_floor: float = Field(default=0.08, ge=0.0, le=1.0)
+    low_score_min_area_ratio: float = Field(default=0.05, ge=0.0, le=1.0)
+    low_score_min_inside: float = Field(default=0.85, ge=0.0, le=1.0)
+    large_residual_area_ratio: float = Field(default=0.08, ge=0.0, le=1.0)
+
+    # 後處理開關（特定場景補丁預設關閉，提高泛用性）
+    enable_overlap_split: bool = True
+    enable_limb_fix: bool = False
+    enable_hand_fix: bool = False
+    enable_legacy_patches: bool = False  # 包含 _drop_corner_marks_legacy
+
+    # 比例化幾何參數（相對於影像面積或對角線）
+    work_max_side: int = Field(default=768, ge=256)
+    hole_fill_max_area_ratio: float = Field(default=0.0005, ge=0.0)
+    dilate_kernel_diag_ratio: float = Field(default=0.004, ge=0.001)
+    core_radius_diag_ratio: float = Field(default=0.015, ge=0.002)
+    min_seed_distance_width_ratio: float = Field(default=0.18, ge=0.05)
+
+    # 色塊切分參數
+    color_link_delta: int = Field(default=36, ge=1, le=255)
+    core_min_area_ratio: float = Field(default=0.0007, ge=0.0)
+    core_min_fraction: float = Field(default=0.12, ge=0.0, le=1.0)
+
+    # 肢體／手部補正參數（啟用對應開關時生效）
+    limb_lab_match: float = Field(default=22.0, ge=1.0)
+    limb_min_gain_area_ratio: float = Field(default=0.0007, ge=0.0)
+    limb_score_min: float = Field(default=0.35, ge=0.0, le=1.0)
+    limb_own_cover: float = Field(default=0.40, ge=0.0, le=1.0)
+    limb_other_cover: float = Field(default=0.15, ge=0.0, le=1.0)
+    limb_anchor_share: float = Field(default=0.55, ge=0.0, le=1.0)
+    hand_gap_area_ratio: float = Field(default=0.0003, ge=0.0)
+    outline_lightness: float = Field(default=100.0, ge=0.0, le=255.0)
+    outline_reach_diag_ratio: float = Field(default=0.002, ge=0.001)
+    hand_min_area_ratio: float = Field(default=0.002, ge=0.0)
+    hand_max_area_ratio: float = Field(default=0.03, ge=0.0)
+    hand_min_lightness: float = Field(default=185.0, ge=0.0, le=255.0)
+    hand_score_min: float = Field(default=0.85, ge=0.0, le=1.0)
+    hand_palm_ratio: float = Field(default=0.16, ge=0.01)
+    hand_finger_share: float = Field(default=0.10, ge=0.0)
+    hand_wrist_cos: float = Field(default=0.70, ge=-1.0, le=1.0)
+    hand_wrist_match: float = Field(default=30.0, ge=1.0)
+    hand_min_votes_area_ratio: float = Field(default=0.00005, ge=0.0)
+    hand_vote_share: float = Field(default=0.55, ge=0.0, le=1.0)
+
+    # Alpha 輸出與背景修補
+    alpha_low: int = Field(default=16, ge=0, le=255)
+    alpha_high: int = Field(default=230, ge=0, le=255)
+    inpaint_radius: int = Field(default=3, ge=1)
+
+    # Qwen3-VL / SAM 2 裁切參數
+    qwen_min_pixels: int = 256 * 32 * 32
+    qwen_max_pixels: int = 1280 * 32 * 32
+    qwen_max_new_tokens: int = 1024
+    crop_pad_ratio: float = Field(default=0.10, ge=0.0, le=0.5)
+    crop_max_side: int = Field(default=1024, ge=256)
+    qwen_min_box_area_ratio: float = Field(default=0.008, ge=0.0, le=1.0)
+    qwen_sample_points: int = Field(default=3, ge=1, le=9)
+
+
+@dataclass
+class ScaleMetrics:
+    """依據原圖尺寸換算出的像素門檻。"""
+
+    height: int
+    width: int
+    area: int
+    diag: float
+    hole_fill_max_area: int
+    core_radius: int
+    core_min_area: int
+    hand_gap_area: int
+    outline_reach: int
+    limb_min_gain: int
+    hand_min_votes: int
+    small_kernel: int
+    med_kernel: int
+
+    @classmethod
+    def from_shape(cls, height: int, width: int, cfg: PipelineConfig) -> "ScaleMetrics":
+        area = height * width
+        diag = math.hypot(width, height)
+
+        def odd(value: float, minimum: int = 3) -> int:
+            k = max(minimum, int(round(value)))
+            return k if k % 2 == 1 else k + 1
+
+        return cls(
+            height=height,
+            width=width,
+            area=area,
+            diag=diag,
+            hole_fill_max_area=max(64, int(area * cfg.hole_fill_max_area_ratio)),
+            core_radius=max(4, int(round(diag * cfg.core_radius_diag_ratio))),
+            core_min_area=max(100, int(area * cfg.core_min_area_ratio)),
+            hand_gap_area=max(32, int(area * cfg.hand_gap_area_ratio)),
+            outline_reach=max(2, int(round(diag * cfg.outline_reach_diag_ratio))),
+            limb_min_gain=max(100, int(area * cfg.limb_min_gain_area_ratio)),
+            hand_min_votes=max(15, int(area * cfg.hand_min_votes_area_ratio)),
+            small_kernel=odd(diag * cfg.dilate_kernel_diag_ratio, 3),
+            med_kernel=odd(diag * cfg.dilate_kernel_diag_ratio * 1.6, 5),
+        )
 
 
 def _download(url: str, dest: Path) -> None:
@@ -242,21 +334,11 @@ def _dynamic_mask(
     stride: int,
     mask_stride: int = 8,
 ) -> np.ndarray:
-    """用 1×1 dynamic conv 把原型特徵組成單人機率圖。proto 為 (C, H, W)。
-
-    相對座標跟 RTMDet-Ins 一樣：錨點與原型格點都在輸入圖的像素座標，再除以 stride*8。
-    """
+    """用 1×1 dynamic conv 把原型特徵組成單人機率圖。proto 為 (C, H, W)。"""
     channels, height, width = proto.shape
     in_channels = channels + 2
     hidden = 8
-    sizes = [
-        hidden * in_channels,
-        hidden * hidden,
-        hidden,
-        hidden,
-        hidden,
-        1,
-    ]
+    sizes = [hidden * in_channels, hidden * hidden, hidden, hidden, hidden, 1]
     if int(kernel.size) != sum(sizes):
         raise RuntimeError(
             f"動態卷積權重長度 {int(kernel.size)}，預期 {sum(sizes)}（原型通道 {channels}）"
@@ -301,7 +383,11 @@ def _letterbox(
     return canvas, pad_w, pad_h, new_w, new_h
 
 
-def _resize_pad(image: Image.Image, size: int, pad_value: int | tuple[int, int, int]) -> tuple[Image.Image, tuple[int, int, int, int]]:
+def _resize_pad(
+    image: Image.Image,
+    size: int,
+    pad_value: int | tuple[int, int, int],
+) -> tuple[Image.Image, tuple[int, int, int, int]]:
     scale = size / max(image.size)
     new_w = max(1, int(image.width * scale))
     new_h = max(1, int(image.height * scale))
@@ -333,6 +419,22 @@ def _proto_chw(proto: np.ndarray) -> np.ndarray:
     return array.astype(np.float32)
 
 
+def _resize_longest(array: np.ndarray, max_side: int) -> tuple[np.ndarray, float]:
+    height, width = array.shape[:2]
+    longest = max(height, width)
+    if longest <= max_side:
+        return array, 1.0
+    scale = max_side / float(longest)
+    new_w = max(1, int(round(width * scale)))
+    new_h = max(1, int(round(height * scale)))
+    interp = cv2.INTER_NEAREST if array.dtype == bool else cv2.INTER_AREA
+    src = array.astype(np.uint8) if array.dtype == bool else array
+    resized = cv2.resize(src, (new_w, new_h), interpolation=interp)
+    if array.dtype == bool:
+        resized = resized > 0
+    return resized, scale
+
+
 @dataclass
 class CharacterMask:
     score: float
@@ -344,15 +446,14 @@ class CharacterMask:
 
 
 class SplitJob(BaseModel):
-    """單張圖的分層參數。"""
+    """單張圖的分層任務。"""
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
     input_path: Path
     output_psd: Path
-    score_threshold: float = Field(default=SCORE_THRESHOLD, ge=0.0, le=1.0)
-    refine_threshold: float = Field(default=REFINE_THRESHOLD, ge=0.0, le=1.0)
     mode: Literal["a", "b"] = "a"
+    config: PipelineConfig = Field(default_factory=PipelineConfig)
 
     @field_validator("input_path")
     @classmethod
@@ -371,7 +472,7 @@ class SplitJob(BaseModel):
 
 
 class AnimeSegmenter:
-    """RTMDet 實例分割加上 ISNet 邊緣精修。保留所有過閾值的人，不只最高分。"""
+    """RTMDet 實例分割加上 ISNet 邊緣精修。"""
 
     def __init__(self) -> None:
         _download(SEG_URL, MODEL_DIR / SEG_NAME)
@@ -393,7 +494,7 @@ class AnimeSegmenter:
         self,
         image: Image.Image,
         score_threshold: float,
-        mask_threshold: float = SCORE_THRESHOLD,
+        cfg: PipelineConfig,
     ) -> list[CharacterMask]:
         rgb = image.convert("RGB")
         canvas, pad_w, pad_h, content_w, content_h = _letterbox(
@@ -416,7 +517,7 @@ class AnimeSegmenter:
             coeff_key = f"coeffs.stride{stride}"
             if score_key not in outputs:
                 continue
-            peaks = _local_peaks(_sigmoid(_spatial_map(outputs[score_key])), score_threshold, MAX_CANDIDATES)
+            peaks = _local_peaks(_sigmoid(_spatial_map(outputs[score_key])), score_threshold, cfg.max_candidates)
             for score, row, col in peaks:
                 anchor_x = col * stride
                 anchor_y = row * stride
@@ -427,19 +528,20 @@ class AnimeSegmenter:
             return []
 
         candidates.sort(key=lambda item: item[0], reverse=True)
-        candidates = candidates[:MAX_CANDIDATES]
-        keep = _nms_boxes([item[4] for item in candidates], [item[0] for item in candidates], BOX_NMS_IOU)
+        candidates = candidates[: cfg.max_candidates]
+        keep = _nms_boxes([item[4] for item in candidates], [item[0] for item in candidates], cfg.box_nms_iou)
         chosen = [candidates[index] for index in keep]
 
+        mask_threshold = cfg.score_threshold
         detected: list[CharacterMask] = []
         binaries: list[np.ndarray] = []
         for score, stride, row, col, box, kernel in chosen:
             coarse = _dynamic_mask(proto, kernel, col * stride, row * stride, stride)
             prob = _prob_to_image(coarse, rgb.size, pad_w, pad_h, content_w, content_h, self.seg_w, self.seg_h)
             binary = prob >= mask_threshold
-            if binaries and any(_mask_iou(binary, previous) >= MASK_NMS_IOU for previous in binaries):
+            if binaries and any(_mask_iou(binary, previous) >= cfg.mask_nms_iou for previous in binaries):
                 continue
-            if int(binary.sum()) < MIN_INSTANCE_AREA * prob.size:
+            if int(binary.sum()) < cfg.min_instance_area_ratio * prob.size:
                 continue
             binaries.append(binary)
             x1 = (box[0] - pad_w) * rgb.width / content_w
@@ -483,7 +585,6 @@ def _prob_to_image(
 
 def _foreground_alpha(image: Image.Image) -> np.ndarray:
     from rembg import remove
-
     from remove_bg import get_session
 
     cut = remove(image.convert("RGB"), session=get_session("isnet-anime"))
@@ -497,19 +598,20 @@ def _absorb_residual(
     foreground: np.ndarray,
     image: Image.Image,
     segmenter: AnimeSegmenter,
-    refine_threshold: float,
+    cfg: PipelineConfig,
+    metrics: ScaleMetrics,
 ) -> list[CharacterMask]:
     height, width = foreground.shape
     image_area = height * width
     covered = np.zeros((height, width), dtype=bool)
     for char in chars:
-        covered |= char.prob >= refine_threshold
+        covered |= char.prob >= cfg.refine_threshold
     residual = ((foreground > 128) & ~covered).astype(np.uint8)
     count, labels, stats, _centroids = cv2.connectedComponentsWithStats(residual, connectivity=8)
-    # 只橋接抗鋸齒缺口。對話框離身體約十像素，不能用大核整塊吸進來。
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-    dilated = [cv2.dilate((char.prob >= refine_threshold).astype(np.uint8), kernel) > 0 for char in chars]
-    large_area = int(LARGE_RESIDUAL_AREA * image_area)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (metrics.small_kernel, metrics.small_kernel))
+    dilated = [cv2.dilate((char.prob >= cfg.refine_threshold).astype(np.uint8), kernel) > 0 for char in chars]
+    large_area = int(cfg.large_residual_area_ratio * image_area)
+    grown_kernel = np.ones((metrics.med_kernel * 2 - 1, metrics.med_kernel * 2 - 1), np.uint8)
     grown: list[CharacterMask] = []
     for label in range(1, count):
         area = int(stats[label, cv2.CC_STAT_AREA])
@@ -519,13 +621,12 @@ def _absorb_residual(
         overlaps = [int(np.count_nonzero(component & zone)) for zone in dilated]
         best = int(np.argmax(overlaps))
         if overlaps[best] <= 0 or overlaps[best] * 2 < area:
-            # 大部分像素沒貼著人物，例如右上角對話框，留在背景。
             continue
         if area >= large_area:
             print(f"殘差補上人物，面積 {area}", flush=True)
             coarse = Image.fromarray(component.astype(np.uint8) * 255)
             prob = segmenter.refine(image, coarse)
-            keep = cv2.dilate(component.astype(np.uint8), np.ones((15, 15), np.uint8)) > 0
+            keep = cv2.dilate(component.astype(np.uint8), grown_kernel) > 0
             grown.append(CharacterMask(score=0.0, prob=np.where(keep, prob, 0.0)))
             continue
         adjacent = component & dilated[best]
@@ -535,18 +636,18 @@ def _absorb_residual(
     return chars
 
 
-def _assign_exclusive(chars: list[CharacterMask], refine_threshold: float) -> list[CharacterMask]:
+def _assign_exclusive(chars: list[CharacterMask], cfg: PipelineConfig) -> list[CharacterMask]:
     if not chars:
         return []
     stack = np.stack([char.prob for char in chars], axis=0)
     winner = np.argmax(stack, axis=0)
     peak = stack.max(axis=0)
-    valid = peak >= refine_threshold
-    contested = (stack >= refine_threshold).sum(axis=0) >= 2
+    valid = peak >= cfg.refine_threshold
+    contested = (stack >= cfg.refine_threshold).sum(axis=0) >= 2
     kept: list[CharacterMask] = []
     for index, char in enumerate(chars):
         owned = (winner == index) & valid
-        if int(owned.sum()) < MIN_INSTANCE_AREA * peak.size:
+        if int(owned.sum()) < cfg.min_instance_area_ratio * peak.size:
             continue
         char.prob = np.where(owned, peak, 0.0).astype(np.float32)
         char.front_score += int(np.count_nonzero(owned & contested))
@@ -559,23 +660,28 @@ def _assign_exclusive(chars: list[CharacterMask], refine_threshold: float) -> li
     return sorted(kept, key=lambda char: (char.front_score, -int((char.prob > 0).sum())))
 
 
-def _cutout(rgb: np.ndarray, prob: np.ndarray) -> Image.Image:
+def _cutout(rgb: np.ndarray, prob: np.ndarray, cfg: PipelineConfig) -> Image.Image:
     alpha = np.clip(prob * 255.0, 0, 255).astype(np.uint8)
-    alpha = harden_alpha(alpha, ALPHA_LOW, ALPHA_HIGH)
+    alpha = harden_alpha(alpha, cfg.alpha_low, cfg.alpha_high)
     color = defringe(rgb, alpha)
     return Image.fromarray(np.dstack([color, alpha]), mode="RGBA")
 
 
-def _inpaint_background(rgb: np.ndarray, alphas: list[np.ndarray]) -> Image.Image:
+def _inpaint_background(
+    rgb: np.ndarray,
+    alphas: list[np.ndarray],
+    cfg: PipelineConfig,
+    metrics: ScaleMetrics,
+) -> Image.Image:
     if not alphas:
         plate = rgb
     else:
         union = np.zeros(rgb.shape[:2], dtype=np.uint8)
         for alpha in alphas:
-            union = np.maximum(union, (alpha > ALPHA_LOW).astype(np.uint8))
-        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+            union = np.maximum(union, (alpha > cfg.alpha_low).astype(np.uint8))
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (metrics.small_kernel, metrics.small_kernel))
         union = cv2.dilate(union, kernel, iterations=2)
-        plate = cv2.inpaint(rgb, union * 255, 3, cv2.INPAINT_TELEA)
+        plate = cv2.inpaint(rgb, union * 255, cfg.inpaint_radius, cv2.INPAINT_TELEA)
     alpha = np.full(rgb.shape[:2], 255, dtype=np.uint8)
     return Image.fromarray(np.dstack([plate, alpha]), mode="RGBA")
 
@@ -586,7 +692,6 @@ def _save_psd(path: Path, layers: list[tuple[str, Image.Image]]) -> None:
     width, height = layers[0][1].size
     psd = PSDImage.new(mode="RGBA", size=(width, height))
     for name, image in layers:
-        # 舊版圖層名只能存 Mac Roman。先建圖層再改名，中文會寫進 Unicode 名稱。
         layer = psd.create_pixel_layer(image.convert("RGBA"), name="layer")
         layer.name = name
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -613,8 +718,8 @@ def _default_psd(src: Path, mode: str = "a") -> Path:
     return ROOT / "output" / f"{src.stem}{suffix}.psd"
 
 
-def _fill_holes(mask: np.ndarray) -> np.ndarray:
-    """補上不接觸畫布邊緣的洞，例如白襯衫被閾值挖空的部分。"""
+def _fill_holes(mask: np.ndarray, max_area: int) -> np.ndarray:
+    """補上不接觸畫布邊緣且小於 max_area 的破洞。"""
     inverse = np.where(mask, np.uint8(0), np.uint8(1))
     count, labels, stats, _centroids = cv2.connectedComponentsWithStats(inverse, connectivity=8)
     filled = mask.copy()
@@ -625,16 +730,13 @@ def _fill_holes(mask: np.ndarray) -> np.ndarray:
         box_w = int(stats[label, cv2.CC_STAT_WIDTH])
         box_h = int(stats[label, cv2.CC_STAT_HEIGHT])
         touches_border = x == 0 or y == 0 or x + box_w >= width or y + box_h >= height
-        # 大衣的對話框也像洞，但不能補。只補襯衫上的小破洞。
-        if not touches_border and int(stats[label, cv2.CC_STAT_AREA]) <= 600:
+        if not touches_border and int(stats[label, cv2.CC_STAT_AREA]) <= max_area:
             filled[labels == label] = True
     return filled
 
 
 def _geodesic(foreground: np.ndarray, seed: np.ndarray) -> np.ndarray:
     """前景遮罩裡，每個像素走到種子的步數。到不了的位置是 -1。"""
-    from collections import deque
-
     height, width = foreground.shape
     dist = np.full((height, width), -1, np.int32)
     queue: deque[tuple[int, int]] = deque()
@@ -652,41 +754,8 @@ def _geodesic(foreground: np.ndarray, seed: np.ndarray) -> np.ndarray:
     return dist
 
 
-def _drop_corner_marks(region: np.ndarray, rgb: np.ndarray, seed_xy: tuple[float, float]) -> np.ndarray:
-    """拿掉離人物種子很遠、貼在畫面上緣的粉紅對話框。"""
-    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
-    hue = hsv[..., 0]
-    pink = ((hue >= 145) | (hue <= 8)) & (hsv[..., 1] > 70) & (hsv[..., 2] > 150) & region
-    count, labels, stats, centroids = cv2.connectedComponentsWithStats(pink.astype(np.uint8), connectivity=8)
-    drop = np.zeros(region.shape, dtype=bool)
-    height = region.shape[0]
-    seed_x, seed_y = seed_xy
-    for label in range(1, count):
-        area = int(stats[label, cv2.CC_STAT_AREA])
-        center_x = float(centroids[label, 0])
-        center_y = float(centroids[label, 1])
-        if area < 80 or center_y > height * 0.22:
-            continue
-        if (center_x - seed_x) ** 2 + (center_y - seed_y) ** 2 < 80.0**2:
-            continue
-        drop[labels == label] = True
-    if not np.any(drop):
-        return region
-    drop = cv2.dilate(drop.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
-    drop &= np.arange(height)[:, None] < int(height * 0.30)
-    return region & ~drop
-
-
-_COLOR_LINK = 36
-_CORE_RADIUS = 4.0
-_CORE_MIN_AREA = 800
-_CORE_MIN_FRACTION = 0.12
-
-
-def _color_components(foreground: np.ndarray, rgb: np.ndarray) -> np.ndarray:
-    """前景裡顏色相近的相鄰像素結成一塊，避免之後從頭髮中間切開。"""
-    from collections import deque
-
+def _color_components(foreground: np.ndarray, rgb: np.ndarray, color_link: int) -> np.ndarray:
+    """前景裡顏色相近的相鄰像素結成一塊。建議傳入縮小後的工作影像以確保效能。"""
     height, width = foreground.shape
     labels = np.zeros((height, width), np.int32)
     visited = ~foreground
@@ -710,7 +779,7 @@ def _color_components(foreground: np.ndarray, rgb: np.ndarray) -> np.ndarray:
                     + abs(int(rgb[ny, nx, 1]) - green)
                     + abs(int(rgb[ny, nx, 2]) - blue)
                 )
-                if gap > _COLOR_LINK:
+                if gap > color_link:
                     continue
                 visited[ny, nx] = True
                 labels[ny, nx] = current
@@ -718,20 +787,52 @@ def _color_components(foreground: np.ndarray, rgb: np.ndarray) -> np.ndarray:
     return labels
 
 
-def _split_thick_pieces(labels: np.ndarray) -> np.ndarray:
+def _drop_corner_marks_legacy(region: np.ndarray, rgb: np.ndarray, seed_xy: tuple[float, float]) -> np.ndarray:
+    """（舊版補丁，預設關閉）拿掉離人物種子很遠、貼在畫面上緣的粉紅對話框。"""
+    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+    hue = hsv[..., 0]
+    pink = ((hue >= 145) | (hue <= 8)) & (hsv[..., 1] > 70) & (hsv[..., 2] > 150) & region
+    count, labels, stats, centroids = cv2.connectedComponentsWithStats(pink.astype(np.uint8), connectivity=8)
+    drop = np.zeros(region.shape, dtype=bool)
+    height, width = region.shape
+    min_dist = math.hypot(width, height) * 0.08
+    min_area = int(height * width * 0.0001)
+    seed_x, seed_y = seed_xy
+    for label in range(1, count):
+        area = int(stats[label, cv2.CC_STAT_AREA])
+        center_x = float(centroids[label, 0])
+        center_y = float(centroids[label, 1])
+        if area < min_area or center_y > height * 0.22:
+            continue
+        if (center_x - seed_x) ** 2 + (center_y - seed_y) ** 2 < min_dist**2:
+            continue
+        drop[labels == label] = True
+    if not np.any(drop):
+        return region
+    drop = cv2.dilate(drop.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+    drop &= np.arange(height)[:, None] < int(height * 0.30)
+    return region & ~drop
+
+
+def _split_thick_pieces(labels: np.ndarray, cfg: PipelineConfig) -> np.ndarray:
     """一塊顏色同時包住兩個人時，從較厚的兩個核心沿細頸切開。"""
     height, width = labels.shape
+    area_total = height * width
+    diag = math.hypot(width, height)
+    core_radius = max(2.5, diag * 0.004)
+    core_min_area = max(80, int(area_total * cfg.core_min_area_ratio))
+
     pieces = labels.copy()
     next_id = int(pieces.max()) + 1
     areas = np.bincount(labels.ravel())
     for label in range(1, areas.size):
         area = int(areas[label])
-        if area < _CORE_MIN_AREA * 2:
+        if area < core_min_area * 2:
             continue
         component = labels == label
         distance = cv2.distanceTransform(component.astype(np.uint8), cv2.DIST_L2, 3)
-        count, cores, stats, centroids = cv2.connectedComponentsWithStats((distance >= _CORE_RADIUS).astype(np.uint8), 8)
-        minimum = max(_CORE_MIN_AREA, int(area * _CORE_MIN_FRACTION))
+        count, cores, stats, centroids = cv2.connectedComponentsWithStats((distance >= core_radius).astype(np.uint8), 8)
+        minimum = max(core_min_area, int(area * cfg.core_min_fraction))
         big = [index for index in range(1, count) if int(stats[index, cv2.CC_STAT_AREA]) >= minimum]
         if len(big) < 2:
             continue
@@ -748,34 +849,6 @@ def _split_thick_pieces(labels: np.ndarray) -> np.ndarray:
             pieces[part] = label if index == 0 else next_id
         next_id += 1
     return pieces
-
-
-def _split_bright_mass(pieces: np.ndarray, rgb: np.ndarray) -> np.ndarray:
-    """白襯衫和皮膚被連成一塊時，把最大片亮區拆開，避免整件襯衫跟腿分到同一人。"""
-    lightness = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB)[..., 0]
-    result = pieces.copy()
-    next_id = int(result.max()) + 1
-    areas = np.bincount(pieces.ravel())
-    for label in range(1, areas.size):
-        area = int(areas[label])
-        if area < 25_000:
-            continue
-        component = pieces == label
-        bright = (component & (lightness >= 228)).astype(np.uint8)
-        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
-        bright = cv2.morphologyEx(bright, cv2.MORPH_CLOSE, kernel)
-        bright = (bright > 0) & component
-        bright = bright.astype(np.uint8)
-        count, cores, stats, _centroids = cv2.connectedComponentsWithStats(bright, connectivity=8)
-        if count < 2:
-            continue
-        biggest = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
-        bright_area = int(stats[biggest, cv2.CC_STAT_AREA])
-        if bright_area < area * 0.2 or area - bright_area < area * 0.2:
-            continue
-        result[component & (cores != biggest)] = next_id
-        next_id += 1
-    return result
 
 
 def _piece_borders(compact: np.ndarray, count: int) -> dict[tuple[int, int], int]:
@@ -800,38 +873,49 @@ def _piece_borders(compact: np.ndarray, count: int) -> dict[tuple[int, int], int
     return borders
 
 
-def _piece_owner(pieces: np.ndarray, anchors: np.ndarray, rgb: np.ndarray) -> np.ndarray | None:
-    """先鎖定明顯屬於某人的色塊（整顆頭），其餘色塊跟著相鄰的已鎖定區塊。"""
+def _piece_owner(pieces: np.ndarray, anchors: np.ndarray) -> np.ndarray | None:
+    """泛用化 N 人版本：先鎖定高信心區塊，其餘依邊界連通度做多源最短路徑歸屬。"""
     import heapq
 
     height, width = pieces.shape
+    num_people = anchors.shape[0]
+    if num_people < 2:
+        return None
     present = np.unique(pieces)
     present = present[present > 0]
-    if present.size < 2:
+    if present.size < num_people:
         return None
     remap = np.zeros(int(present.max()) + 1, np.int32)
     remap[present] = np.arange(1, present.size + 1)
     compact = remap[pieces]
     flat = compact.ravel()
     count = np.bincount(flat).astype(np.float64)
+    min_confident_area = max(60.0, height * width * 0.0004)
+
     xs = np.arange(width, dtype=np.float64)[None, :]
     ys = np.arange(height, dtype=np.float64)[:, None]
-    nearer_girl = (
-        (xs - float(anchors[1, 0])) ** 2 + (ys - float(anchors[1, 1])) ** 2
-        < (xs - float(anchors[0, 0])) ** 2 + (ys - float(anchors[0, 1])) ** 2
-    ).astype(np.float64)
-    girl_votes = np.bincount(flat, weights=nearer_girl.ravel())
-    share = np.zeros_like(count)
-    valid = count > 0
-    share[valid] = girl_votes[valid] / count[valid]
+    dists = np.stack(
+        [(xs - float(anchors[p, 0])) ** 2 + (ys - float(anchors[p, 1])) ** 2 for p in range(num_people)],
+        axis=0,
+    )
+    nearest_person = np.argmin(dists, axis=0)
+    votes = np.stack(
+        [np.bincount(flat, weights=(nearest_person == p).astype(np.float64).ravel(), minlength=count.size) for p in range(num_people)],
+        axis=0,
+    )
+    denom = np.maximum(count, 1.0)
+    shares = votes / denom[None, :]
+    best_person = np.argmax(shares, axis=0)
+    best_share = shares.max(axis=0)
+
     owner = np.full(count.shape, -1, np.int8)
-    confident = count >= 400
-    owner[confident & (share >= 0.60)] = 1
-    owner[confident & (share <= 0.25)] = 0
+    confident = (count >= min_confident_area) & (best_share >= 0.65)
+    owner[confident] = best_person[confident].astype(np.int8)
     owner[0] = -1
-    locked = owner >= 0
-    if not np.any(owner == 0) or not np.any(owner == 1):
-        owner[valid] = (share[valid] >= 0.5).astype(np.int8)
+
+    # 若有人沒有任何鎖定區塊，退回最近種子距離歸屬
+    if any(not np.any(owner == p) for p in range(num_people)):
+        owner[count > 0] = best_person[count > 0].astype(np.int8)
         owner[0] = -1
 
     borders = _piece_borders(compact, int(present.size))
@@ -840,8 +924,9 @@ def _piece_owner(pieces: np.ndarray, anchors: np.ndarray, rgb: np.ndarray) -> np
         weight = 1.0 / shared
         adjacent[left].append((right, weight))
         adjacent[right].append((left, weight))
-    distance = np.full((2, int(present.size) + 1), np.inf, np.float64)
-    for person in (0, 1):
+
+    distance = np.full((num_people, int(present.size) + 1), np.inf, np.float64)
+    for person in range(num_people):
         queue: list[tuple[float, int]] = []
         for label in np.nonzero(owner == person)[0].tolist():
             distance[person, label] = 0.0
@@ -857,68 +942,40 @@ def _piece_owner(pieces: np.ndarray, anchors: np.ndarray, rgb: np.ndarray) -> np
                 if nxt < distance[person, other]:
                     distance[person, other] = nxt
                     heapq.heappush(queue, (nxt, other))
+
     for label in np.nonzero(owner < 0)[0].tolist():
         if label == 0:
             continue
-        reachable = np.isfinite(distance[:, label])
-        if not np.any(reachable):
-            owner[label] = 1 if share[label] >= 0.5 else 0
-        elif reachable[0] and (not reachable[1] or distance[0, label] <= distance[1, label]):
-            owner[label] = 0
+        col = distance[:, label]
+        if np.any(np.isfinite(col)):
+            owner[label] = int(np.argmin(col))
         else:
-            owner[label] = 1
-    lightness = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB)[..., 0].ravel().astype(np.float64)
-    mean_light = np.bincount(flat, weights=lightness) / np.maximum(count, 1)
-    grid_x = np.broadcast_to(np.arange(width, dtype=np.float64), (height, width)).ravel()
-    grid_y = np.broadcast_to(np.arange(height, dtype=np.float64)[:, None], (height, width)).ravel()
-    center_x = np.bincount(flat, weights=grid_x) / np.maximum(count, 1)
-    center_y = np.bincount(flat, weights=grid_y) / np.maximum(count, 1)
-    for label in range(1, owner.shape[0]):
-        if locked[label] or count[label] <= 0 or count[label] >= 2500 or mean_light[label] < 220:
-            continue
-        dist_man = (center_x[label] - float(anchors[0, 0])) ** 2 + (center_y[label] - float(anchors[0, 1])) ** 2
-        dist_girl = (center_x[label] - float(anchors[1, 0])) ** 2 + (center_y[label] - float(anchors[1, 1])) ** 2
-        owner[label] = 0 if dist_man <= dist_girl else 1
+            owner[label] = int(best_person[label])
+
     mask = owner[compact]
-    return np.stack([(mask == person) & (compact > 0) for person in (0, 1)], axis=0)
+    return np.stack([(mask == person) & (compact > 0) for person in range(num_people)], axis=0)
 
 
-def _return_bright_scraps(owned: np.ndarray, rgb: np.ndarray) -> np.ndarray:
-    """女生圖層上、不接頭髮的白襯衫碎片還給左側的人。"""
-    if owned.shape[0] != 2:
-        return owned
-    lightness = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB)[..., 0]
-    girl = owned[1]
-    bright = (girl & (lightness >= 225)).astype(np.uint8)
-    count, labels, stats, centroids = cv2.connectedComponentsWithStats(bright, connectivity=8)
-    height, width = girl.shape
-    scraps = np.zeros(girl.shape, dtype=bool)
-    for label in range(1, count):
-        area = int(stats[label, cv2.CC_STAT_AREA])
-        top = int(stats[label, cv2.CC_STAT_TOP])
-        center_x = float(centroids[label, 0])
-        if area > 4000 or center_x > width * 0.55:
-            continue
-        if top < int(height * 0.12) and center_x > width * 0.35:
-            continue
-        scraps[labels == label] = True
-    if not np.any(scraps):
-        return owned
-    result = owned.copy()
-    result[0] = owned[0] | scraps
-    result[1] = girl & ~scraps
-    return result
-
-
-def _split_overlapping(prob: np.ndarray, rgb: np.ndarray) -> list[np.ndarray]:
-    """一個實例包住疊在一起的兩個人時，依色塊完整歸屬，而不是直線對切。"""
+def _split_overlapping(
+    prob: np.ndarray,
+    rgb: np.ndarray,
+    cfg: PipelineConfig,
+    metrics: ScaleMetrics,
+) -> list[np.ndarray]:
+    """一個實例包住重疊人物時，在工作解析度上依色塊連通度與多源最短路徑拆開。"""
     height, width = prob.shape
     foreground = prob >= 0.55
     single = [prob >= 0.5]
-    if float(foreground.mean()) < 0.2:
+    if not cfg.enable_overlap_split or float(foreground.mean()) < 0.2:
         return single
-    rows = np.arange(height)[:, None]
-    upper = foreground & (rows < int(height * 0.55))
+
+    # 縮小至 work_max_side 進行 K-Means 與純 Python BFS，兼顧速度與比例一致
+    fg_small, _ = _resize_longest(foreground, cfg.work_max_side)
+    rgb_small, _ = _resize_longest(rgb, cfg.work_max_side)
+    sh, sw = fg_small.shape
+
+    rows = np.arange(sh)[:, None]
+    upper = fg_small & (rows < int(sh * 0.55))
     ys, xs = np.nonzero(upper)
     if xs.size < 32:
         return single
@@ -927,23 +984,27 @@ def _split_overlapping(prob: np.ndarray, rgb: np.ndarray) -> list[np.ndarray]:
     _compactness, _point_labels, centers = cv2.kmeans(points, 2, None, criteria, 8, cv2.KMEANS_PP_CENTERS)
     centers = centers[np.argsort(centers[:, 0])]
     seed_distance = float(np.hypot(*(centers[0] - centers[1])))
-    if seed_distance < width * 0.18:
+    if seed_distance < sw * cfg.min_seed_distance_width_ratio:
         return single
 
-    pieces = _split_bright_mass(_split_thick_pieces(_color_components(foreground, rgb)), rgb)
-    owned = _piece_owner(pieces, centers, rgb)
-    if owned is not None:
-        owned = _return_bright_scraps(owned, rgb)
-    if owned is None:
+    pieces = _split_thick_pieces(_color_components(fg_small, rgb_small, cfg.color_link_delta), cfg)
+    owned_small = _piece_owner(pieces, centers)
+    if owned_small is None:
         return single
+
     regions: list[np.ndarray] = []
-    for index in range(owned.shape[0]):
-        region = _fill_holes(owned[index])
-        if float(region.mean()) < 0.08:
+    scale_x = width / float(sw)
+    scale_y = height / float(sh)
+    for index in range(owned_small.shape[0]):
+        full_mask = cv2.resize(owned_small[index].astype(np.uint8), (width, height), interpolation=cv2.INTER_NEAREST) > 0
+        region = _fill_holes(full_mask, metrics.hole_fill_max_area)
+        if float(region.mean()) < max(0.05, cfg.min_instance_area_ratio * 2):
             return single
-        seed = (float(centers[index, 0]), float(centers[index, 1]))
-        regions.append(_drop_corner_marks(region, rgb, seed))
-    print(f"重疊人物拆成 {len(regions)} 人，種子距 {seed_distance:.0f}", flush=True)
+        if cfg.enable_legacy_patches:
+            seed = (float(centers[index, 0]) * scale_x, float(centers[index, 1]) * scale_y)
+            region = _drop_corner_marks_legacy(region, rgb, seed)
+        regions.append(region)
+    print(f"重疊人物拆成 {len(regions)} 人，種子距 {seed_distance * scale_x:.0f}px", flush=True)
     return regions
 
 
@@ -955,10 +1016,7 @@ def _qwen_dir() -> Path:
 
 
 def _qwen_download_hint() -> str:
-    return (
-        "huggingface-cli download "
-        f"{QWEN_HF_ID} --local-dir models\\{QWEN_DIR_NAME}"
-    )
+    return f"huggingface-cli download {QWEN_HF_ID} --local-dir models\\{QWEN_DIR_NAME}"
 
 
 def _require_qwen_weights() -> Path:
@@ -988,9 +1046,7 @@ def _require_qwen_weights() -> Path:
         )
     weights = list(path.glob("*.safetensors")) + list(path.glob("*.bin"))
     if not weights:
-        raise SystemExit(
-            f"Qwen 目錄缺少權重檔：{path}\n請之後執行：\n{_qwen_download_hint()}"
-        )
+        raise SystemExit(f"Qwen 目錄缺少權重檔：{path}\n請之後執行：\n{_qwen_download_hint()}")
     return path
 
 
@@ -1008,23 +1064,17 @@ def _extract_json_payload(text: str) -> Any:
         return json.loads(match.group(1))
 
 
-def _iter_qwen_items(payload: Any) -> list[dict[str, Any]]:
-    if isinstance(payload, list):
-        return [item for item in payload if isinstance(item, dict)]
-    if isinstance(payload, dict):
-        for key in ("characters", "people", "persons", "items", "detections"):
-            value = payload.get(key)
-            if isinstance(value, list):
-                return [item for item in value if isinstance(item, dict)]
-        if "bbox_2d" in payload:
-            return [payload]
-    return []
-
-
-def _boxes_from_qwen(payload: Any, width: int, height: int) -> list[tuple[float, float, float, float]]:
+def _parse_boxes(
+    items: list[dict[str, Any]],
+    width: int,
+    height: int,
+    min_area_ratio: float,
+) -> list[tuple[float, float, float, float]]:
     boxes: list[tuple[float, float, float, float]] = []
     image_area = float(width * height)
-    for item in _iter_qwen_items(payload):
+    for item in items:
+        if not isinstance(item, dict):
+            continue
         raw = item.get("bbox_2d", item.get("bbox"))
         if not isinstance(raw, list) or len(raw) != 4:
             continue
@@ -1033,7 +1083,6 @@ def _boxes_from_qwen(payload: Any, width: int, height: int) -> list[tuple[float,
         except (TypeError, ValueError):
             continue
         x1, y1, x2, y2 = coords
-        # 官方 0–1000；若模型誤回 0–1，一併接住。
         scale = 1000.0 if max(abs(x1), abs(y1), abs(x2), abs(y2)) > 1.5 else 1.0
         px1 = max(0.0, min(width - 1.0, x1 / scale * width))
         py1 = max(0.0, min(height - 1.0, y1 / scale * height))
@@ -1041,18 +1090,49 @@ def _boxes_from_qwen(payload: Any, width: int, height: int) -> list[tuple[float,
         py2 = max(0.0, min(float(height), y2 / scale * height))
         if px2 <= px1 or py2 <= py1:
             continue
-        if (px2 - px1) * (py2 - py1) < QWEN_MIN_BOX_AREA * image_area:
+        if (px2 - px1) * (py2 - py1) < min_area_ratio * image_area:
             continue
         boxes.append((px1, py1, px2, py2))
     boxes.sort(key=lambda box: (box[0], box[1]))
     return boxes
 
 
+def _boxes_from_qwen(
+    payload: Any,
+    width: int,
+    height: int,
+    cfg: PipelineConfig,
+) -> tuple[list[tuple[float, float, float, float]], list[tuple[float, float, float, float]]]:
+    """同時解析 characters 框與 exclude（對話框/音效字等）排除框。"""
+    char_items: list[dict[str, Any]] = []
+    exclude_items: list[dict[str, Any]] = []
+
+    if isinstance(payload, list):
+        char_items = [item for item in payload if isinstance(item, dict)]
+    elif isinstance(payload, dict):
+        for key in ("characters", "people", "persons", "items", "detections"):
+            value = payload.get(key)
+            if isinstance(value, list):
+                char_items = [item for item in value if isinstance(item, dict)]
+                break
+        if not char_items and "bbox_2d" in payload:
+            char_items = [payload]
+        for key in ("exclude", "excluded", "distractions", "bubbles", "ignore"):
+            value = payload.get(key)
+            if isinstance(value, list):
+                exclude_items = [item for item in value if isinstance(item, dict)]
+                break
+
+    chars = _parse_boxes(char_items, width, height, cfg.qwen_min_box_area_ratio)
+    excludes = _parse_boxes(exclude_items, width, height, 0.001)
+    return chars, excludes
+
+
 def _expand_box(
     box: tuple[float, float, float, float],
     width: int,
     height: int,
-    ratio: float = CROP_PAD_RATIO,
+    ratio: float,
 ) -> tuple[int, int, int, int]:
     x1, y1, x2, y2 = box
     pad_x = (x2 - x1) * ratio
@@ -1065,7 +1145,7 @@ def _expand_box(
     )
 
 
-def _mask_box(mask: np.ndarray) -> tuple[int, int, int, int] | None:
+def _mask_box(mask: np.ndarray, pad_ratio: float) -> tuple[int, int, int, int] | None:
     ys, xs = np.nonzero(mask)
     if xs.size == 0:
         return None
@@ -1074,33 +1154,21 @@ def _mask_box(mask: np.ndarray) -> tuple[int, int, int, int] | None:
         (float(xs.min()), float(ys.min()), float(xs.max() + 1), float(ys.max() + 1)),
         width,
         height,
+        pad_ratio,
     )
 
 
-def _resize_longest(rgb: np.ndarray, max_side: int) -> tuple[np.ndarray, float]:
-    height, width = rgb.shape[:2]
-    longest = max(height, width)
-    if longest <= max_side:
-        return rgb, 1.0
-    scale = max_side / float(longest)
-    new_w = max(1, int(round(width * scale)))
-    new_h = max(1, int(round(height * scale)))
-    resized = cv2.resize(rgb, (new_w, new_h), interpolation=cv2.INTER_AREA)
-    return resized, scale
-
-
 class _QwenLocator:
-    """本機 uncensored Qwen3-VL-8B。只做人物框，不產 mask。"""
+    """本機 uncensored Qwen3-VL-8B。輸出人物框與排除框。"""
 
-    def __init__(self) -> None:
+    def __init__(self, cfg: PipelineConfig) -> None:
+        self.cfg = cfg
         self.model_dir = _require_qwen_weights()
         try:
             import torch
             from transformers import AutoProcessor, BitsAndBytesConfig
         except ImportError as exc:
-            raise SystemExit(
-                "Mode B 需要 torch／transformers／bitsandbytes。請在專案目錄執行：uv sync"
-            ) from exc
+            raise SystemExit("Mode B 需要 torch／transformers／bitsandbytes。請在專案目錄執行：uv sync") from exc
         try:
             from transformers import Qwen3VLForConditionalGeneration as ModelCls
         except ImportError:
@@ -1127,7 +1195,10 @@ class _QwenLocator:
         )
         self.model.eval()
 
-    def locate(self, image: Image.Image) -> tuple[str, list[tuple[float, float, float, float]]]:
+    def locate(
+        self,
+        image: Image.Image,
+    ) -> tuple[str, list[tuple[float, float, float, float]], list[tuple[float, float, float, float]]]:
         rgb = image.convert("RGB")
         messages = [
             {
@@ -1136,8 +1207,8 @@ class _QwenLocator:
                     {
                         "type": "image",
                         "image": rgb,
-                        "min_pixels": QWEN_MIN_PIXELS,
-                        "max_pixels": QWEN_MAX_PIXELS,
+                        "min_pixels": self.cfg.qwen_min_pixels,
+                        "max_pixels": self.cfg.qwen_max_pixels,
                     },
                     {"type": "text", "text": QWEN_PROMPT},
                 ],
@@ -1172,7 +1243,7 @@ class _QwenLocator:
         device = next(self.model.parameters()).device
         inputs = inputs.to(device)
         with self._torch.inference_mode():
-            generated = self.model.generate(**inputs, max_new_tokens=QWEN_MAX_NEW_TOKENS)
+            generated = self.model.generate(**inputs, max_new_tokens=self.cfg.qwen_max_new_tokens)
         trimmed = [
             out_ids[len(in_ids) :]
             for in_ids, out_ids in zip(inputs.input_ids, generated, strict=True)
@@ -1186,8 +1257,8 @@ class _QwenLocator:
             payload = _extract_json_payload(raw)
         except json.JSONDecodeError as exc:
             raise SystemExit(f"Qwen 沒有回傳可解析的 JSON：\n{raw}") from exc
-        boxes = _boxes_from_qwen(payload, rgb.width, rgb.height)
-        return raw, boxes
+        boxes, excludes = _boxes_from_qwen(payload, rgb.width, rgb.height, self.cfg)
+        return raw, boxes, excludes
 
     def unload(self) -> None:
         self.model = None
@@ -1197,179 +1268,8 @@ class _QwenLocator:
             self._torch.cuda.empty_cache()
 
 
-def _detect_with_qwen(
-    image: Image.Image,
-    rgb: np.ndarray,
-    locator: _QwenLocator,
-) -> list[CharacterMask]:
-    raw, boxes = locator.locate(image)
-    locator.unload()
-    if not boxes:
-        raise SystemExit(f"Qwen 沒有找到人物。原始回覆：\n{raw}")
-    print(f"Qwen 找到 {len(boxes)} 人", flush=True)
-    height, width = rgb.shape[:2]
-    centers = [((box[0] + box[2]) * 0.5, (box[1] + box[3]) * 0.5) for box in boxes]
-    sam = _Sam2()
-    detected: list[CharacterMask] = []
-    for index, box in enumerate(boxes):
-        crop_box = _expand_box(box, width, height)
-        x1, y1, x2, y2 = crop_box
-        if x2 - x1 < 8 or y2 - y1 < 8:
-            continue
-        crop = rgb[y1:y2, x1:x2]
-        crop_small, scale = _resize_longest(crop, CROP_MAX_SIDE)
-        embedding = sam.encode(crop_small)
-        crop_h, crop_w = crop_small.shape[:2]
-        points: list[tuple[int, int]] = []
-        labels: list[int] = []
-        own_x = int(round((centers[index][0] - x1) * scale))
-        own_y = int(round((centers[index][1] - y1) * scale))
-        points.append((min(max(own_x, 0), crop_w - 1), min(max(own_y, 0), crop_h - 1)))
-        labels.append(1)
-        for other, (ox, oy) in enumerate(centers):
-            if other == index:
-                continue
-            if not (x1 <= ox < x2 and y1 <= oy < y2):
-                continue
-            points.append(
-                (
-                    min(max(int(round((ox - x1) * scale)), 0), crop_w - 1),
-                    min(max(int(round((oy - y1) * scale)), 0), crop_h - 1),
-                )
-            )
-            labels.append(0)
-        masks, scores = sam.masks(embedding, points, labels, crop_w, crop_h)
-        best = int(np.argmax(scores))
-        mask_small = masks[best].astype(np.uint8)
-        mask_crop = cv2.resize(mask_small, (x2 - x1, y2 - y1), interpolation=cv2.INTER_NEAREST) > 0
-        full = np.zeros((height, width), dtype=np.float32)
-        full[y1:y2, x1:x2] = mask_crop.astype(np.float32)
-        if float(full.mean()) < MIN_INSTANCE_AREA * 0.25:
-            print(f"略過過小的 Qwen 框 {index + 1}", flush=True)
-            continue
-        detected.append(CharacterMask(score=float(scores[best]), prob=full, box=box))
-    if not detected:
-        raise SystemExit(f"SAM 沒有從 Qwen 框切出人物。原始回覆：\n{raw}")
-    return detected
-
-
-def _refine_on_crop(
-    segmenter: AnimeSegmenter,
-    image: Image.Image,
-    filled: np.ndarray,
-) -> np.ndarray:
-    box = _mask_box(filled)
-    if box is None:
-        return np.zeros(filled.shape, dtype=np.float32)
-    x1, y1, x2, y2 = box
-    crop_image = image.crop((x1, y1, x2, y2))
-    crop_mask = Image.fromarray(filled[y1:y2, x1:x2].astype(np.uint8) * 255)
-    crop_prob = segmenter.refine(crop_image, crop_mask)
-    full = np.zeros(filled.shape, dtype=np.float32)
-    full[y1:y2, x1:x2] = crop_prob
-    return full
-
-
-def _prepare_characters(
-    image: Image.Image,
-    rgb: np.ndarray,
-    detected: list[CharacterMask],
-    segmenter: AnimeSegmenter,
-    crop_refine: bool = False,
-) -> list[CharacterMask]:
-    """人數夠就各自精修；只有一大塊時沿兩個人的種子切開。"""
-    substantial = [char for char in detected if float((char.prob >= 0.5).mean()) >= MIN_INSTANCE_AREA]
-    separate = len(substantial) >= 2 and all(
-        _mask_iou(substantial[0].prob >= 0.5, other.prob >= 0.5) < MASK_NMS_IOU
-        for other in substantial[1:]
-    )
-    if crop_refine and separate:
-        sources = [(char.score, char.prob >= 0.5, char.prob) for char in substantial]
-    elif crop_refine and len(substantial) == 1:
-        regions = _split_overlapping(substantial[0].prob, rgb)
-        sources = [(substantial[0].score, region, substantial[0].prob) for region in regions]
-    elif crop_refine and substantial:
-        sources = [(char.score, char.prob >= 0.5, char.prob) for char in substantial]
-    elif separate:
-        sources = [(char.score, char.prob >= 0.5, char.prob) for char in substantial]
-    elif substantial:
-        regions = _split_overlapping(substantial[0].prob, rgb)
-        sources = [(substantial[0].score, region, substantial[0].prob) for region in regions]
-    else:
-        return []
-
-    refined: list[CharacterMask] = []
-    for index, (score, region, guide) in enumerate(sources, start=1):
-        print(f"精修 {index}/{len(sources)}", flush=True)
-        filled = _fill_holes(region.astype(bool))
-        if crop_refine:
-            prob = _refine_on_crop(segmenter, image, filled)
-        else:
-            coarse = Image.fromarray(filled.astype(np.uint8) * 255)
-            prob = segmenter.refine(image, coarse)
-        allow = cv2.dilate(filled.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
-        prob = np.where(allow, np.maximum(prob, filled.astype(np.float32)), 0.0)
-        # 疊在前面的人，粗遮罩機率通常更高。
-        front = int(guide[filled].mean() * 1000) if int(filled.sum()) else 0
-        refined.append(CharacterMask(score=score, prob=prob.astype(np.float32), front_score=front))
-    return refined
-
-
-def _keep_verified(
-    detected: list[CharacterMask],
-    foreground: np.ndarray,
-    score_threshold: float,
-) -> list[CharacterMask]:
-    """高分候選直接收；低分候選要夠大，而且幾乎整塊落在去背前景裡。"""
-    solid = foreground > 128
-    kept: list[CharacterMask] = []
-    for char in detected:
-        if char.score >= score_threshold:
-            kept.append(char)
-            continue
-        mask = char.prob >= SCORE_THRESHOLD
-        area = float(mask.mean())
-        if area < LOW_SCORE_MIN_AREA:
-            continue
-        inside = float((mask & solid).sum()) / max(int(mask.sum()), 1)
-        if inside < LOW_SCORE_MIN_INSIDE:
-            continue
-        print(f"收下低分人物：分數 {char.score:.2f}，面積 {area:.1%}，在前景內 {inside:.0%}", flush=True)
-        kept.append(char)
-    return kept
-
-
-def _deepest_point(mask: np.ndarray) -> tuple[int, int] | None:
-    if int(mask.sum()) < 20:
-        return None
-    distance = cv2.distanceTransform(mask.astype(np.uint8), cv2.DIST_L2, 5)
-    y, x = np.unravel_index(int(distance.argmax()), distance.shape)
-    return int(x), int(y)
-
-
-def _garment_anchor(mask: np.ndarray, labels: np.ndarray) -> tuple[int, int] | None:
-    """這個人最大、而且大部分落在自己身上的色塊。環抱的手會是另一塊顏色。"""
-    present = np.unique(labels[mask])
-    present = present[present > 0]
-    best_area = 0
-    best_label = 0
-    for label in present.tolist():
-        component = labels == label
-        area = int(component.sum())
-        if area < 400:
-            continue
-        inside = int((component & mask).sum())
-        if inside / area < LIMB_ANCHOR_SHARE or inside <= best_area:
-            continue
-        best_area = inside
-        best_label = int(label)
-    if best_label == 0:
-        return _deepest_point(mask)
-    return _deepest_point((labels == best_label) & mask)
-
-
 class _Sam2:
-    """SAM 2 tiny。影像先拉到 1024，點座標依寬高各自縮放，不留黑邊。"""
+    """SAM 2 tiny。全流程重用單一實例。"""
 
     def __init__(self) -> None:
         _download(f"{SAM_URL}/{SAM_ENCODER_NAME}", MODEL_DIR / SAM_ENCODER_NAME)
@@ -1423,6 +1323,217 @@ class _Sam2:
         return binary, scores
 
 
+def _sample_positive_points(
+    box: tuple[float, float, float, float],
+    other_boxes: list[tuple[float, float, float, float]],
+    crop_box: tuple[int, int, int, int],
+    scale: float,
+    crop_w: int,
+    crop_h: int,
+    count: int,
+) -> list[tuple[int, int]]:
+    """在角色框內採樣正點，優先避開其他角色框的重疊區，減少單一中心點誤落在背景/別人身上的機率。"""
+    bx1, by1, bx2, by2 = box
+    x1, y1, _x2, _y2 = crop_box
+    cx, cy = (bx1 + bx2) * 0.5, (by1 + by2) * 0.5
+    candidates = [
+        (cx, cy),
+        (cx, by1 + (by2 - by1) * 0.30),
+        (cx, by1 + (by2 - by1) * 0.65),
+        (bx1 + (bx2 - bx1) * 0.35, cy),
+        (bx1 + (bx2 - bx1) * 0.65, cy),
+    ]
+
+    def inside_other(px: float, py: float) -> bool:
+        return any(ox1 <= px <= ox2 and oy1 <= py <= oy2 for ox1, oy1, ox2, oy2 in other_boxes)
+
+    clean = [pt for pt in candidates if not inside_other(pt[0], pt[1])]
+    chosen = clean[:count] if clean else candidates[:1]
+    result: list[tuple[int, int]] = []
+    for px, py in chosen:
+        sx = min(max(int(round((px - x1) * scale)), 0), crop_w - 1)
+        sy = min(max(int(round((py - y1) * scale)), 0), crop_h - 1)
+        result.append((sx, sy))
+    return result
+
+
+def _detect_with_qwen(
+    image: Image.Image,
+    rgb: np.ndarray,
+    locator: _QwenLocator,
+    sam: _Sam2,
+    cfg: PipelineConfig,
+) -> tuple[list[CharacterMask], list[tuple[float, float, float, float]]]:
+    raw, boxes, excludes = locator.locate(image)
+    locator.unload()
+    if not boxes:
+        raise SystemExit(f"Qwen 沒有找到人物。原始回覆：\n{raw}")
+    print(f"Qwen 找到 {len(boxes)} 人，排除區 {len(excludes)} 處", flush=True)
+    height, width = rgb.shape[:2]
+    centers = [((box[0] + box[2]) * 0.5, (box[1] + box[3]) * 0.5) for box in boxes]
+    detected: list[CharacterMask] = []
+    for index, box in enumerate(boxes):
+        crop_box = _expand_box(box, width, height, cfg.crop_pad_ratio)
+        x1, y1, x2, y2 = crop_box
+        if x2 - x1 < 8 or y2 - y1 < 8:
+            continue
+        crop = rgb[y1:y2, x1:x2]
+        crop_small, scale = _resize_longest(crop, cfg.crop_max_side)
+        embedding = sam.encode(crop_small)
+        crop_h, crop_w = crop_small.shape[:2]
+        other_boxes = [b for i, b in enumerate(boxes) if i != index]
+        points = _sample_positive_points(box, other_boxes, crop_box, scale, crop_w, crop_h, cfg.qwen_sample_points)
+        labels = [1] * len(points)
+        for other, (ox, oy) in enumerate(centers):
+            if other == index or not (x1 <= ox < x2 and y1 <= oy < y2):
+                continue
+            points.append(
+                (
+                    min(max(int(round((ox - x1) * scale)), 0), crop_w - 1),
+                    min(max(int(round((oy - y1) * scale)), 0), crop_h - 1),
+                )
+            )
+            labels.append(0)
+        for ex1, ey1, ex2, ey2 in excludes:
+            ecx, ecy = (ex1 + ex2) * 0.5, (ey1 + ey2) * 0.5
+            if x1 <= ecx < x2 and y1 <= ecy < y2:
+                points.append(
+                    (
+                        min(max(int(round((ecx - x1) * scale)), 0), crop_w - 1),
+                        min(max(int(round((ecy - y1) * scale)), 0), crop_h - 1),
+                    )
+                )
+                labels.append(0)
+
+        masks, scores = sam.masks(embedding, points, labels, crop_w, crop_h)
+        best = int(np.argmax(scores))
+        mask_small = masks[best].astype(np.uint8)
+        mask_crop = cv2.resize(mask_small, (x2 - x1, y2 - y1), interpolation=cv2.INTER_NEAREST) > 0
+        full = np.zeros((height, width), dtype=np.float32)
+        full[y1:y2, x1:x2] = mask_crop.astype(np.float32)
+        if float(full.mean()) < cfg.min_instance_area_ratio * 0.25:
+            print(f"略過過小的 Qwen 框 {index + 1}", flush=True)
+            continue
+        detected.append(CharacterMask(score=float(scores[best]), prob=full, box=box))
+    if not detected:
+        raise SystemExit(f"SAM 沒有從 Qwen 框切出人物。原始回覆：\n{raw}")
+    return detected, excludes
+
+
+def _refine_on_crop(
+    segmenter: AnimeSegmenter,
+    image: Image.Image,
+    filled: np.ndarray,
+    cfg: PipelineConfig,
+) -> np.ndarray:
+    box = _mask_box(filled, cfg.crop_pad_ratio)
+    if box is None:
+        return np.zeros(filled.shape, dtype=np.float32)
+    x1, y1, x2, y2 = box
+    crop_image = image.crop((x1, y1, x2, y2))
+    crop_mask = Image.fromarray(filled[y1:y2, x1:x2].astype(np.uint8) * 255)
+    crop_prob = segmenter.refine(crop_image, crop_mask)
+    full = np.zeros(filled.shape, dtype=np.float32)
+    full[y1:y2, x1:x2] = crop_prob
+    return full
+
+
+def _prepare_characters(
+    image: Image.Image,
+    rgb: np.ndarray,
+    detected: list[CharacterMask],
+    segmenter: AnimeSegmenter,
+    cfg: PipelineConfig,
+    metrics: ScaleMetrics,
+    crop_refine: bool = False,
+) -> list[CharacterMask]:
+    substantial = [char for char in detected if float((char.prob >= 0.5).mean()) >= cfg.min_instance_area_ratio]
+    separate = len(substantial) >= 2 and all(
+        _mask_iou(substantial[0].prob >= 0.5, other.prob >= 0.5) < cfg.mask_nms_iou
+        for other in substantial[1:]
+    )
+    if separate:
+        sources = [(char.score, char.prob >= 0.5, char.prob) for char in substantial]
+    elif substantial:
+        regions = _split_overlapping(substantial[0].prob, rgb, cfg, metrics)
+        sources = [(substantial[0].score, region, substantial[0].prob) for region in regions]
+    else:
+        return []
+
+    refined: list[CharacterMask] = []
+    for index, (score, region, guide) in enumerate(sources, start=1):
+        print(f"精修 {index}/{len(sources)}", flush=True)
+        filled = _fill_holes(region.astype(bool), metrics.hole_fill_max_area)
+        if crop_refine:
+            prob = _refine_on_crop(segmenter, image, filled, cfg)
+        else:
+            coarse = Image.fromarray(filled.astype(np.uint8) * 255)
+            prob = segmenter.refine(image, coarse)
+        allow = cv2.dilate(filled.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+        prob = np.where(allow, np.maximum(prob, filled.astype(np.float32)), 0.0)
+        front = int(guide[filled].mean() * 1000) if int(filled.sum()) else 0
+        refined.append(CharacterMask(score=score, prob=prob.astype(np.float32), front_score=front))
+    return refined
+
+
+def _keep_verified(
+    detected: list[CharacterMask],
+    foreground: np.ndarray,
+    cfg: PipelineConfig,
+) -> list[CharacterMask]:
+    """高分候選直接收；低分候選要夠大，而且幾乎整塊落在去背前景裡。"""
+    solid = foreground > 128
+    kept: list[CharacterMask] = []
+    for char in detected:
+        if char.score >= cfg.score_threshold:
+            kept.append(char)
+            continue
+        mask = char.prob >= cfg.score_threshold
+        area = float(mask.mean())
+        if area < cfg.low_score_min_area_ratio:
+            continue
+        inside = float((mask & solid).sum()) / max(int(mask.sum()), 1)
+        if inside < cfg.low_score_min_inside:
+            continue
+        print(f"收下低分人物：分數 {char.score:.2f}，面積 {area:.1%}，在前景內 {inside:.0%}", flush=True)
+        kept.append(char)
+    return kept
+
+
+def _deepest_point(mask: np.ndarray) -> tuple[int, int] | None:
+    if int(mask.sum()) < 20:
+        return None
+    distance = cv2.distanceTransform(mask.astype(np.uint8), cv2.DIST_L2, 5)
+    y, x = np.unravel_index(int(distance.argmax()), distance.shape)
+    return int(x), int(y)
+
+
+def _garment_anchor(
+    mask: np.ndarray,
+    labels: np.ndarray,
+    cfg: PipelineConfig,
+    metrics: ScaleMetrics,
+) -> tuple[int, int] | None:
+    present = np.unique(labels[mask])
+    present = present[present > 0]
+    best_area = 0
+    best_label = 0
+    min_area = max(100, metrics.core_min_area // 2)
+    for label in present.tolist():
+        component = labels == label
+        area = int(component.sum())
+        if area < min_area:
+            continue
+        inside = int((component & mask).sum())
+        if inside / area < cfg.limb_anchor_share or inside <= best_area:
+            continue
+        best_area = inside
+        best_label = int(label)
+    if best_label == 0:
+        return _deepest_point(mask)
+    return _deepest_point((labels == best_label) & mask)
+
+
 def _refresh_boxes(chars: list[CharacterMask], refine_threshold: float) -> None:
     named = []
     for char in chars:
@@ -1437,114 +1548,31 @@ def _refresh_boxes(chars: list[CharacterMask], refine_threshold: float) -> None:
         char.name = f"人物{index}"
 
 
-def _reassign_limbs(
-    chars: list[CharacterMask],
-    rgb: np.ndarray,
-    foreground: np.ndarray,
-    refine_threshold: float,
-) -> list[CharacterMask]:
-    """對方身上、顏色卻屬於這個人衣服的區域，用點提示遮罩搬回來。"""
-    if len(chars) < 2:
-        return chars
-    owned = [char.prob >= refine_threshold for char in chars]
-    union = np.zeros(owned[0].shape, dtype=bool)
-    for mask in owned:
-        union |= mask
-    if int(union.sum()) < 100:
-        return chars
-    labels = _color_components(union, rgb)
-    points = [_garment_anchor(mask, labels) for mask in owned]
-    if any(point is None for point in points):
-        return chars
-    anchors = [point for point in points if point is not None]
-    try:
-        sam = _Sam2()
-        embedding = sam.encode(rgb)
-    except Exception as exc:
-        print(f"肢體補正略過：{exc}", file=sys.stderr)
-        return chars
-
-    height, width = rgb.shape[:2]
-    lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
-    cores: list[np.ndarray] = []
-    for mask, point in zip(owned, anchors, strict=True):
-        zone = np.zeros(mask.shape, np.uint8)
-        cv2.circle(zone, point, LIMB_CORE_RADIUS, 1, -1)
-        cores.append((zone > 0) & mask)
-
-    claims: list[np.ndarray] = []
-    for index, point in enumerate(anchors):
-        others = [anchors[other] for other in range(len(anchors)) if other != index]
-        masks, scores = sam.masks(embedding, [point, *others], [1, *([0] * len(others))], width, height)
-        prompt = lab[point[1], point[0]]
-        distance = np.sqrt(((lab - prompt) ** 2).sum(axis=2))
-        best_gain = -1.0
-        chosen: np.ndarray | None = None
-        for mask, score in zip(masks, scores.tolist(), strict=True):
-            if score < LIMB_SCORE_MIN:
-                continue
-            cover_own = float((mask & cores[index]).sum()) / max(int(cores[index].sum()), 1)
-            cover_other = max(
-                float((mask & cores[other]).sum()) / max(int(cores[other].sum()), 1)
-                for other in range(len(cores))
-                if other != index
-            )
-            if cover_own < LIMB_OWN_COVER or cover_other > LIMB_OTHER_COVER:
-                continue
-            extra = np.zeros(mask.shape, dtype=bool)
-            for other, region in enumerate(owned):
-                if other != index:
-                    extra |= region
-            extra = mask & extra & ~owned[index] & (foreground > 128)
-            same = int((extra & (distance <= LIMB_LAB_MATCH)).sum())
-            foreign = int((extra & (distance > LIMB_LAB_MATCH)).sum())
-            gain = float(same - foreign)
-            if gain > best_gain:
-                best_gain = gain
-                chosen = mask
-        if chosen is None or best_gain < LIMB_MIN_GAIN:
-            claims.append(np.zeros(union.shape, dtype=bool))
-            continue
-        claims.append(_solid_claim(chosen, distance <= LIMB_LAB_MATCH, foreground > 128, lab[..., 0]))
-
-    moved = [0 for _ in chars]
-    for index, claim in enumerate(claims):
-        if not np.any(claim):
-            continue
-        for other in range(len(chars)):
-            if other == index:
-                continue
-            piece = claim & owned[other] & ~cores[other] & ~claims[other]
-            moved[index] += _transfer(chars, owned, piece, index, other)
-    for char, count in zip(chars, moved, strict=True):
-        if count:
-            print(f"SAM 移回 {char.name}：{count} 像素", flush=True)
-
-    hands = _reassign_hands(chars, owned, labels, anchors, lab, foreground, sam, embedding)
-    for char, count in zip(chars, hands, strict=True):
-        if count:
-            print(f"手部移回 {char.name}：{count} 像素", flush=True)
-    _refresh_boxes(chars, refine_threshold)
-    return chars
-
-
-def _solid_claim(part: np.ndarray, matched: np.ndarray, solid: np.ndarray, lightness: np.ndarray) -> np.ndarray:
-    """顏色門檻會漏掉毛衣紋路、陰影與描線，補平 SAM 遮罩內的斑點並帶上邊緣的細線。"""
+def _solid_claim(
+    part: np.ndarray,
+    matched: np.ndarray,
+    solid: np.ndarray,
+    lightness: np.ndarray,
+    cfg: PipelineConfig,
+    metrics: ScaleMetrics,
+) -> np.ndarray:
     claim = part & matched & solid
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    k = metrics.med_kernel
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
     claim = (cv2.morphologyEx(claim.astype(np.uint8), cv2.MORPH_CLOSE, kernel) > 0) & part & solid
     gaps = (part & solid & ~claim).astype(np.uint8)
     count, labels, stats, _centroids = cv2.connectedComponentsWithStats(gaps, connectivity=8)
     small = np.zeros(count, dtype=bool)
-    small[1:] = stats[1:, cv2.CC_STAT_AREA] < HAND_GAP_AREA
+    small[1:] = stats[1:, cv2.CC_STAT_AREA] < metrics.hand_gap_area
     claim |= small[labels]
     if not np.any(claim):
         return claim
-    # 描線只有兩三像素寬，開運算會把它整條拿掉；整片深色頭髮則留得住，不會被帶走。
-    dark = (lightness <= OUTLINE_LIGHTNESS).astype(np.uint8)
-    blob = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    dark = (lightness <= cfg.outline_lightness).astype(np.uint8)
+    sk = metrics.small_kernel
+    blob = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (sk, sk))
     thin = (dark > 0) & ~(cv2.morphologyEx(dark, cv2.MORPH_OPEN, blob) > 0)
-    near = cv2.dilate(claim.astype(np.uint8), np.ones((OUTLINE_REACH * 2 + 1,) * 2, np.uint8)) > 0
+    reach = metrics.outline_reach * 2 + 1
+    near = cv2.dilate(claim.astype(np.uint8), np.ones((reach, reach), np.uint8)) > 0
     inside = part & solid & (dark > 0) & near
     return claim | inside | (near & thin & solid)
 
@@ -1569,14 +1597,14 @@ def _hand_wrist_votes(
     hand: np.ndarray,
     lab: np.ndarray,
     garments: list[np.ndarray],
+    cfg: PipelineConfig,
 ) -> list[int] | None:
-    """開運算拿掉手指留下手掌，手掌背向手指那一側接著的袖口顏色就是主人的衣服。"""
     area = int(hand.sum())
-    radius = max(3, int(np.sqrt(area) * HAND_PALM_RATIO))
+    radius = max(3, int(np.sqrt(area) * cfg.hand_palm_ratio))
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1))
     palm = cv2.morphologyEx(hand.astype(np.uint8), cv2.MORPH_OPEN, kernel) > 0
     fingers = cv2.morphologyEx((hand & ~palm).astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8)) > 0
-    if int(palm.sum()) == 0 or int(fingers.sum()) < HAND_FINGER_SHARE * area:
+    if int(palm.sum()) == 0 or int(fingers.sum()) < cfg.hand_finger_share * area:
         return None
     palm_y, palm_x = np.argwhere(palm).mean(axis=0)
     finger_y, finger_x = np.argwhere(fingers).mean(axis=0)
@@ -1589,13 +1617,13 @@ def _hand_wrist_votes(
     ys, xs = np.nonzero(ring)
     offsets = np.stack([xs - palm_x, ys - palm_y], axis=1)
     cosine = (offsets @ axis) / (np.linalg.norm(offsets, axis=1) + 1e-6)
-    behind = cosine <= -HAND_WRIST_COS
+    behind = cosine <= -cfg.hand_wrist_cos
     samples = lab[ys[behind], xs[behind]]
     if samples.shape[0] == 0:
         return None
     distances = np.stack([np.sqrt(((samples - color) ** 2).sum(axis=1)) for color in garments], axis=0)
     nearest = distances.argmin(axis=0)
-    close = distances.min(axis=0) <= HAND_WRIST_MATCH
+    close = distances.min(axis=0) <= cfg.hand_wrist_match
     return [int(((nearest == person) & close).sum()) for person in range(len(garments))]
 
 
@@ -1608,8 +1636,9 @@ def _reassign_hands(
     foreground: np.ndarray,
     sam: _Sam2,
     embedding: dict[str, np.ndarray],
+    cfg: PipelineConfig,
+    metrics: ScaleMetrics,
 ) -> list[int]:
-    """手和臉、毛衣常是同一種米色，不能靠顏色分。用 SAM 切出手形，再看手腕接哪個人的袖口。"""
     height, width = labels.shape
     image_area = height * width
     garments = [lab[y, x] for x, y in anchors]
@@ -1622,7 +1651,8 @@ def _reassign_hands(
     candidates = [
         label
         for label in range(1, areas.size)
-        if HAND_MIN_AREA * image_area <= areas[label] <= HAND_MAX_AREA * image_area and lightness[label] >= HAND_MIN_LIGHTNESS
+        if cfg.hand_min_area_ratio * image_area <= areas[label] <= cfg.hand_max_area_ratio * image_area
+        and lightness[label] >= cfg.hand_min_lightness
     ]
     moved = [0 for _ in chars]
     done = np.zeros((height, width), dtype=bool)
@@ -1635,14 +1665,14 @@ def _reassign_hands(
         best = int(np.argmax(scores))
         hand = masks[best] & union & solid
         area = int(hand.sum())
-        if float(scores[best]) < HAND_SCORE_MIN or not HAND_MIN_AREA * image_area <= area <= HAND_MAX_AREA * image_area:
+        if float(scores[best]) < cfg.hand_score_min or not cfg.hand_min_area_ratio * image_area <= area <= cfg.hand_max_area_ratio * image_area:
             continue
         done |= hand
-        votes = _hand_wrist_votes(hand, lab, garments)
-        if votes is None or sum(votes) < HAND_MIN_VOTES:
+        votes = _hand_wrist_votes(hand, lab, garments, cfg)
+        if votes is None or sum(votes) < metrics.hand_min_votes:
             continue
         owner = int(np.argmax(votes))
-        if votes[owner] < HAND_VOTE_SHARE * sum(votes):
+        if votes[owner] < cfg.hand_vote_share * sum(votes):
             continue
         pair_scores = []
         for person, anchor in enumerate(anchors):
@@ -1657,48 +1687,181 @@ def _reassign_hands(
             pair_scores.append(float(pair.max()))
         if int(np.argmax(pair_scores)) != owner:
             continue
-        hand = _solid_claim(hand, hand, solid, lab[..., 0])
+        hand = _solid_claim(hand, hand, solid, lab[..., 0], cfg, metrics)
         for other in range(len(chars)):
             if other != owner:
                 moved[owner] += _transfer(chars, owned, hand & owned[other], owner, other)
     return moved
 
 
+def _reassign_limbs(
+    chars: list[CharacterMask],
+    rgb: np.ndarray,
+    foreground: np.ndarray,
+    cfg: PipelineConfig,
+    metrics: ScaleMetrics,
+    sam: _Sam2 | None,
+) -> list[CharacterMask]:
+    if len(chars) < 2 or (not cfg.enable_limb_fix and not cfg.enable_hand_fix):
+        return chars
+    owned = [char.prob >= cfg.refine_threshold for char in chars]
+    union = np.zeros(owned[0].shape, dtype=bool)
+    for mask in owned:
+        union |= mask
+    if int(union.sum()) < max(100, int(metrics.area * 0.001)):
+        return chars
+
+    # 在工作解析度上計算色塊再放大回原圖，避免高解析度 BFS 過慢
+    union_small, _ = _resize_longest(union, cfg.work_max_side)
+    rgb_small, _ = _resize_longest(rgb, cfg.work_max_side)
+    labels_small = _color_components(union_small, rgb_small, cfg.color_link_delta)
+    labels = cv2.resize(labels_small.astype(np.int32), (metrics.width, metrics.height), interpolation=cv2.INTER_NEAREST)
+
+    points = [_garment_anchor(mask, labels, cfg, metrics) for mask in owned]
+    if any(point is None for point in points):
+        return chars
+    anchors = [point for point in points if point is not None]
+    try:
+        sam = sam if sam is not None else _Sam2()
+        embedding = sam.encode(rgb)
+    except Exception as exc:
+        print(f"肢體補正略過：{exc}", file=sys.stderr)
+        return chars
+
+    lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+    cores: list[np.ndarray] = []
+    for mask, point in zip(owned, anchors, strict=True):
+        zone = np.zeros(mask.shape, np.uint8)
+        cv2.circle(zone, point, metrics.core_radius, 1, -1)
+        cores.append((zone > 0) & mask)
+
+    if cfg.enable_limb_fix:
+        claims: list[np.ndarray] = []
+        for index, point in enumerate(anchors):
+            others = [anchors[other] for other in range(len(anchors)) if other != index]
+            masks, scores = sam.masks(embedding, [point, *others], [1, *([0] * len(others))], metrics.width, metrics.height)
+            prompt = lab[point[1], point[0]]
+            distance = np.sqrt(((lab - prompt) ** 2).sum(axis=2))
+            best_gain = -1.0
+            chosen: np.ndarray | None = None
+            for mask, score in zip(masks, scores.tolist(), strict=True):
+                if score < cfg.limb_score_min:
+                    continue
+                cover_own = float((mask & cores[index]).sum()) / max(int(cores[index].sum()), 1)
+                cover_other = max(
+                    float((mask & cores[other]).sum()) / max(int(cores[other].sum()), 1)
+                    for other in range(len(cores))
+                    if other != index
+                )
+                if cover_own < cfg.limb_own_cover or cover_other > cfg.limb_other_cover:
+                    continue
+                extra = np.zeros(mask.shape, dtype=bool)
+                for other, region in enumerate(owned):
+                    if other != index:
+                        extra |= region
+                extra = mask & extra & ~owned[index] & (foreground > 128)
+                same = int((extra & (distance <= cfg.limb_lab_match)).sum())
+                foreign = int((extra & (distance > cfg.limb_lab_match)).sum())
+                gain = float(same - foreign)
+                if gain > best_gain:
+                    best_gain = gain
+                    chosen = mask
+            if chosen is None or best_gain < metrics.limb_min_gain:
+                claims.append(np.zeros(union.shape, dtype=bool))
+                continue
+            claims.append(_solid_claim(chosen, distance <= cfg.limb_lab_match, foreground > 128, lab[..., 0], cfg, metrics))
+
+        moved = [0 for _ in chars]
+        for index, claim in enumerate(claims):
+            if not np.any(claim):
+                continue
+            for other in range(len(chars)):
+                if other == index:
+                    continue
+                piece = claim & owned[other] & ~cores[other] & ~claims[other]
+                moved[index] += _transfer(chars, owned, piece, index, other)
+        for char, count in zip(chars, moved, strict=True):
+            if count:
+                print(f"SAM 移回 {char.name}：{count} 像素", flush=True)
+
+    if cfg.enable_hand_fix:
+        hands = _reassign_hands(chars, owned, labels, anchors, lab, foreground, sam, embedding, cfg, metrics)
+        for char, count in zip(chars, hands, strict=True):
+            if count:
+                print(f"手部移回 {char.name}：{count} 像素", flush=True)
+
+    _refresh_boxes(chars, cfg.refine_threshold)
+    return chars
+
+
+def _apply_exclude_boxes(
+    foreground: np.ndarray,
+    excludes: list[tuple[float, float, float, float]],
+) -> np.ndarray:
+    """將 Qwen 標記的排除框（對話框／音效字等）從前景遮罩扣除。"""
+    if not excludes:
+        return foreground
+    cleaned = foreground.copy()
+    height, width = cleaned.shape
+    for x1, y1, x2, y2 in excludes:
+        ix1, iy1 = max(0, int(round(x1))), max(0, int(round(y1)))
+        ix2, iy2 = min(width, int(round(x2))), min(height, int(round(y2)))
+        cleaned[iy1:iy2, ix1:ix2] = 0
+    return cleaned
+
+
 def split_image(job: SplitJob) -> tuple[Path, Path | None, list[CharacterMask]]:
+    cfg = job.config
     image = Image.open(job.input_path).convert("RGB")
     rgb = np.asarray(image)
+    metrics = ScaleMetrics.from_shape(image.height, image.width, cfg)
+
     if job.mode == "b":
         _require_qwen_weights()
     segmenter = AnimeSegmenter()
+    sam: _Sam2 | None = None
+    excludes: list[tuple[float, float, float, float]] = []
+
     print(f"模式 {job.mode.upper()}，原圖 {image.width}x{image.height}", flush=True)
     foreground = _foreground_alpha(image)
+
     if job.mode == "b":
-        print("Qwen 定位人物", flush=True)
-        locator = _QwenLocator()
+        print("Qwen 定位人物與排除物", flush=True)
+        locator = _QwenLocator(cfg)
+        sam = _Sam2()
         try:
-            detected = _detect_with_qwen(image, rgb, locator)
+            detected, excludes = _detect_with_qwen(image, rgb, locator, sam, cfg)
         finally:
             locator.unload()
+        foreground = _apply_exclude_boxes(foreground, excludes)
         print(f"粗分割 {len(detected)} 人", flush=True)
-        refined = _prepare_characters(image, rgb, detected, segmenter, crop_refine=True)
+        refined = _prepare_characters(image, rgb, detected, segmenter, cfg, metrics, crop_refine=True)
     else:
         print("偵測人物", flush=True)
-        floor = min(job.score_threshold, LOW_SCORE_FLOOR)
-        detected = _keep_verified(segmenter.detect(image, floor), foreground, job.score_threshold)
+        floor = min(cfg.score_threshold, cfg.low_score_floor)
+        detected = _keep_verified(segmenter.detect(image, floor, cfg), foreground, cfg)
         print(f"粗分割 {len(detected)} 人", flush=True)
-        refined = _prepare_characters(image, rgb, detected, segmenter)
+        refined = _prepare_characters(image, rgb, detected, segmenter, cfg, metrics)
+
     print("對齊前景殘差", flush=True)
-    refined = _absorb_residual(refined, foreground, image, segmenter, job.refine_threshold)
-    ordered = _assign_exclusive(refined, job.refine_threshold)
-    print("補正遮擋的肢體", flush=True)
-    ordered = _reassign_limbs(ordered, rgb, foreground, job.refine_threshold)
+    refined = _absorb_residual(refined, foreground, image, segmenter, cfg, metrics)
+    ordered = _assign_exclusive(refined, cfg)
+
+    if cfg.enable_limb_fix or cfg.enable_hand_fix:
+        print("補正遮擋的肢體／手部", flush=True)
+        ordered = _reassign_limbs(ordered, rgb, foreground, cfg, metrics, sam)
+
     if not ordered:
         raise SystemExit("沒有分離出人物")
-    characters = [_cutout(rgb, char.prob) for char in ordered]
+
+    characters = [_cutout(rgb, char.prob, cfg) for char in ordered]
     for char, cut in zip(ordered, characters, strict=True):
         char.image = cut
-    background = _inpaint_background(rgb, [np.asarray(cut.getchannel("A")) for cut in characters])
-    layers: list[tuple[str, Image.Image]] = [("背景", background), *[(char.name, char.image) for char in ordered if char.image is not None]]
+    background = _inpaint_background(rgb, [np.asarray(cut.getchannel("A")) for cut in characters], cfg, metrics)
+    layers: list[tuple[str, Image.Image]] = [
+        ("背景", background),
+        *[(char.name, char.image) for char in ordered if char.image is not None],
+    ]
     _save_psd(job.output_psd, layers)
 
     folder = job.output_psd.parent / job.output_psd.stem
@@ -1710,16 +1873,20 @@ def split_image(job: SplitJob) -> tuple[Path, Path | None, list[CharacterMask]]:
     opaque_error = []
     for cut in characters:
         alpha = np.asarray(cut.getchannel("A"))
-        opaque = alpha >= ALPHA_HIGH
+        opaque = alpha >= cfg.alpha_high
         if int(opaque.sum()) == 0:
             continue
         color = np.asarray(cut)[..., :3]
         opaque_error.append(float(np.abs(color[opaque].astype(np.int16) - rgb[opaque].astype(np.int16)).mean()))
-        outside &= alpha <= ALPHA_LOW
+        outside &= alpha <= cfg.alpha_low
     bg_rgb = np.asarray(background)[..., :3]
-    outside_error = float(np.abs(bg_rgb[outside].astype(np.int16) - rgb[outside].astype(np.int16)).mean()) if int(outside.sum()) else 0.0
+    outside_error = (
+        float(np.abs(bg_rgb[outside].astype(np.int16) - rgb[outside].astype(np.int16)).mean())
+        if int(outside.sum())
+        else 0.0
+    )
     covered = float((foreground > 128).mean())
-    owned = float((np.maximum.reduce([np.asarray(cut.getchannel("A")) for cut in characters]) > ALPHA_LOW).mean())
+    owned = float((np.maximum.reduce([np.asarray(cut.getchannel("A")) for cut in characters]) > cfg.alpha_low).mean())
     print(f"前景占比 {covered:.1%}，人物圖層占比 {owned:.1%}")
     if opaque_error:
         print(f"人物不透明區與原圖平均差 {sum(opaque_error) / len(opaque_error):.2f}")
@@ -1743,8 +1910,30 @@ def split_image(job: SplitJob) -> tuple[Path, Path | None, list[CharacterMask]]:
     return job.output_psd, clip_path, ordered
 
 
+def _load_config(args: argparse.Namespace) -> PipelineConfig:
+    data: dict[str, Any] = {}
+    if args.profile is not None:
+        profile_path = args.profile.expanduser().resolve()
+        if not profile_path.is_file():
+            raise SystemExit(f"找不到設定檔：{profile_path}")
+        data = json.loads(profile_path.read_text(encoding="utf-8"))
+    if args.score is not None:
+        data["score_threshold"] = args.score
+    if args.refine_score is not None:
+        data["refine_threshold"] = args.refine_score
+    if args.no_overlap_split:
+        data["enable_overlap_split"] = False
+    if args.enable_limb_fix:
+        data["enable_limb_fix"] = True
+    if args.enable_hand_fix:
+        data["enable_hand_fix"] = True
+    if args.enable_legacy_patches:
+        data["enable_legacy_patches"] = True
+    return PipelineConfig(**data)
+
+
 def parse_args(argv: list[str]) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="A/B：把圖中每個人與背景拆成 PSD / CLIP 圖層。")
+    parser = argparse.ArgumentParser(description="泛用化 A/B：把圖中每個人與背景拆成 PSD / CLIP 圖層。")
     parser.add_argument(
         "input",
         nargs="?",
@@ -1753,8 +1942,13 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="輸入圖片或資料夾，預設 data 內全部圖檔（含子資料夾）",
     )
     parser.add_argument("-o", "--output", type=Path, default=None, help="輸出 PSD 路徑")
-    parser.add_argument("--score", type=float, default=SCORE_THRESHOLD, help="實例分數閾值")
-    parser.add_argument("--refine-score", type=float, default=REFINE_THRESHOLD, help="精修遮罩閾值")
+    parser.add_argument("--profile", type=Path, default=None, help="JSON 設定檔路徑（覆寫預設 PipelineConfig）")
+    parser.add_argument("--score", type=float, default=None, help="覆寫實例分數閾值")
+    parser.add_argument("--refine-score", type=float, default=None, help="覆寫精修遮罩閾值")
+    parser.add_argument("--no-overlap-split", action="store_true", help="停用重疊人物色塊拆解")
+    parser.add_argument("--enable-limb-fix", action="store_true", help="啟用 SAM 2 肢體越界色彩補正")
+    parser.add_argument("--enable-hand-fix", action="store_true", help="啟用 SAM 2 手部袖口投票補正")
+    parser.add_argument("--enable-legacy-patches", action="store_true", help="啟用舊版特定圖補丁（如粉紅角落框移除）")
     parser.add_argument(
         "--mode",
         choices=("a", "b", "ai"),
@@ -1770,6 +1964,7 @@ def main(argv: list[str] | None = None) -> int:
     if len(sources) > 1 and args.output is not None:
         raise SystemExit("批次模式不要指定 -o，結果會寫到 output\\")
 
+    cfg = _load_config(args)
     mode = "b" if args.mode in {"b", "ai"} else "a"
     print(f"共 {len(sources)} 張，模式 {mode.upper()}", flush=True)
     failed = False
@@ -1780,9 +1975,8 @@ def main(argv: list[str] | None = None) -> int:
             job = SplitJob(
                 input_path=src,
                 output_psd=output,
-                score_threshold=args.score,
-                refine_threshold=args.refine_score,
                 mode=mode,
+                config=cfg,
             )
         except ValueError as exc:
             print(exc, file=sys.stderr)

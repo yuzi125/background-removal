@@ -3,7 +3,6 @@
 第一次執行會下載約 415 MB 的實例分割模型，以及約 155 MB 的 SAM 2 點提示模型到 models\\。用法（PowerShell）::
 
     python split_layers.py
-    python split_layers.py data\\HEk46wbaoAAd_NW.jpeg
 """
 
 from __future__ import annotations

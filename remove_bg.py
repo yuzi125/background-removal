@@ -6,7 +6,7 @@
 
     uv sync
     python remove_bg.py
-    uv run python remove_bg.py data\\images.jpg -o output\\images.png
+    uv run python remove_bg.py
 """
 
 from __future__ import annotations
