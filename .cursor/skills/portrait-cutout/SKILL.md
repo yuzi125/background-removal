@@ -15,6 +15,16 @@ description: >-
 
 細節見 [reference.md](reference.md)。任務說明見 `docs/本地人物去背任務.md`、`model_add.md`。
 
+## 分工（Mode B 主力架構）
+
+| 層 | 負責 | 不負責 |
+|----|------|--------|
+| Qwen3-VL | 找出有哪些人、排除對話框與音效字、給頭／胸／手正點與負點 | 最終 alpha、顏色或站位規則 |
+| SAM 2 + ISNet | 把粗框與提示點變成人物遮罩與髮絲邊緣 | 判斷誰是誰、用色塊拆人 |
+| 傳統數學 | 互斥分配、小洞填補、去溢色、背景修補、扣除 exclude 框 | 寫死顏色、HSV、上緣位置 |
+
+Mode B **禁止**走 `_split_overlapping`／`_color_components`。人數以 Qwen 為準；點缺失時只退回框內幾何採樣，不退回色塊切分。Mode A 仍可保留色塊拆解，當作無 Qwen 權重時的後備。
+
 ## 泛化性（改碼前必守）
 
 這段優先於任何「先把這張測圖修好」的衝動。
@@ -34,6 +44,7 @@ description: >-
 - 預設只處理 `data/images.jpg`
 - `_drop_corner_marks` 依粉紅 HSV + 上緣位置刪前景（基線 `split_layers.py` 仍有；v2 已關進 legacy）
 - 為了讓某一張過關，把 `score_threshold` 或色票調成只適合那張
+- Mode B 在 SAM 遮罩重疊時改回色塊切分
 
 ## 入口怎麼選
 
@@ -53,8 +64,10 @@ description: >-
 uv sync
 .\.venv\Scripts\Activate.ps1
 python remove_bg.py
-python split_layers_ab_v2.py
+python split_layers_ab_v2.py --mode b
 ```
+
+有 GPU 與 Qwen 權重時用 `--mode b`。無權重時不要改下載官方有審查版；可暫用 `--mode a`。
 
 ## 工作流程
 
@@ -62,8 +75,8 @@ python split_layers_ab_v2.py
 Task Progress:
 - [ ] 確認 data/ 有圖；沒有就先要圖，不要假設檔名
 - [ ] 讀目前主線腳本與 PipelineConfig，確認這次要動哪一段
-- [ ] 依泛化性規則改碼（相對門檻、config、補丁 opt-in）
-- [ ] Mode A 先跑通；Mode B 缺權重就停，不要改下官方有審查版
+- [ ] 依分工與泛化性規則改碼
+- [ ] Mode B 缺權重就停；不要改下官方有審查版
 - [ ] 看 output/<stem>/人物*.png 與指標
 - [ ] 用 data/ 多張圖（或使用者提供的新圖）再跑一輪
 ```
@@ -74,19 +87,9 @@ Task Progress:
 - 批次不要加 `-o`，結果寫到 `output/`。
 - 輸入大約 2500×2500 時，維持「縮小推理、遮罩放大回原圖」。
 
-### 2. Mode A（預設，快速）
+### 2. Mode B（主力，語意定位）
 
-原圖 → AnimeSegmenter + `isnet-anime` 前景引導 → 精修 → 互斥歸屬 → cutout → 背景 inpaint → PSD／CLIP。
-
-```powershell
-python split_layers_ab_v2.py --mode a
-```
-
-適合人數清楚、背景單純的圖。先用這條建立對照。
-
-### 3. Mode B（可選，語意定位）
-
-原圖 → 本機 uncensored Qwen3-VL-8B 出人物框與排除框 → SAM 2 → 既有精修／cutout。
+原圖 → Qwen 出人物框、正負點、排除框 → SAM 2 → ISNet 精修 → 互斥／填洞／去溢色／補背景。
 
 ```powershell
 python split_layers_ab_v2.py --mode b
@@ -95,21 +98,33 @@ python split_layers_ab_v2.py --mode b
 - 權重目錄：`models/qwen3-vl-8b-uncensored`（或環境變數 `QWEN_VL_DIR`）。
 - **使用者沒叫下載就不要下載。** 缺權重應印路徑與下載指令後結束。
 - 下載指令見 `使用指令.txt`；HF id：`huihui-ai/Huihui-Qwen3-VL-8B-Instruct-abliterated`。
-- Mode B 推論後必須 unload Qwen，再跑後段；全流程重用同一個 SAM 2。
-- Qwen prompt 要維持通用（所有動漫／插畫人物 + 非人物前景干擾），不要改成只描述某一張測圖。
+- Qwen 推論後必須 unload，再跑 SAM／ISNet；全流程重用同一個 SAM 2。
+- Qwen prompt 維持通用：所有動漫／插畫人物、非人物前景干擾、身體正點。不要改成只描述某一張測圖。
+- 正點必須落在自己的框內（允許 `crop_pad_ratio` 外擴）。其他人的正點與排除框中心當負點。
+- 這份 SAM 2 ONNX decoder 只吃點，不吃 box。
+
+### 3. Mode A（後備，快速）
+
+原圖 → AnimeSegmenter + `isnet-anime` 前景引導 → 精修 → 必要時色塊拆重疊 → 互斥歸屬 → cutout → 背景 inpaint。
+
+```powershell
+python split_layers_ab_v2.py --mode a
+```
+
+無 Qwen 權重、或只要 CPU 對照時使用。
 
 ### 4. 改哪一段
 
-毛邊多半在前景引導與 `_cutout`。人數錯、重疊切錯才動偵測／歸屬。
+毛邊多半在前景引導與 `_cutout`。人數錯、重疊切錯，Mode B 先查 Qwen 點與負點，不要加回顏色規則。
 
 | 症狀 | 先動 |
 |------|------|
 | 白邊、黑邊、吃色 | `defringe`、半透明邊緣 |
 | 鋸齒 | `harden_alpha` 過猛；保留 soft alpha |
-| 漏髮絲／吃進背景 | 前景引導、refine |
-| 兩人黏成一塊 | overlap split、互斥歸屬 |
-| 對話框／音效字進人物層 | Mode B exclude，或通用的非人物排除；不要單圖色票 |
-| 肢體／手被隔壁人吃掉 | 先確認是否該開 `--enable-limb-fix`／`--enable-hand-fix`，再開對應補正 |
+| 漏髮絲／吃進背景 | ISNet refine、前景引導 |
+| 兩人黏成一塊 | Mode B：Qwen 正負點與 SAM；Mode A：overlap split |
+| 對話框／音效字進人物層 | Mode B exclude |
+| 肢體／手被隔壁人吃掉 | Mode B 補手部正點；不要預設打開色票投票 |
 
 一次只換一個變因。輸出檔名要能分開 A/B（v2 的 Mode B 預設 `<stem>_b.psd`）。
 
@@ -121,7 +136,8 @@ python split_layers_ab_v2.py --mode b
 - [ ] 邊緣少白暈／黑邊／吃色；是 soft 抗鋸齒，不是硬鋸齒
 - [ ] 髮絲與服裝輪廓沒有大塊漏切
 - [ ] 不依賴檔名或單圖補丁
-- [ ] 無參數可跑完 `data/` 全部圖檔
+- [ ] Mode B 日誌可看到每人正負點來源（`qwen` 或 `geometry`）
+- [ ] 無參數或 `--mode b` 可跑完 `data/` 全部圖檔
 - [ ] 日誌裡的前景占比、不透明區色差、背景未遮區色差沒有無故惡化
 
 視覺檢查要打開 PNG，不能只看有沒有產出檔案。

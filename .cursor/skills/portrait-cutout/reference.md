@@ -6,7 +6,7 @@
 
 | 檔案 | 角色 |
 |------|------|
-| `split_layers_ab_v2.py` | 泛用化 A/B。`PipelineConfig` + `ScaleMetrics`。Mode A／B。legacy 補丁預設關。 |
+| `split_layers_ab_v2.py` | 泛用化 A/B。Mode B：Qwen 框／點／排除 → SAM 2 → ISNet；不走色塊切分。Mode A 保留舊分割。 |
 | `split_layers.py` | 基線拆層。絕對像素常數、預設 `_drop_corner_marks`。只做對照，除非使用者指定改它。 |
 | `remove_bg.py` | 整圖去背。提供 `defringe`、`harden_alpha`、`iter_inputs`、`get_session`。 |
 | `docs/本地人物去背任務.md` | 切緣任務與舊 A/B 表（文件仍寫 `split_layers.py`；實作主線以 v2 為準）。 |
@@ -33,7 +33,6 @@
 ```powershell
 uv sync
 python remove_bg.py
-python split_layers_ab_v2.py
 python split_layers_ab_v2.py --mode a
 python split_layers_ab_v2.py --mode b
 python split_layers_ab_v2.py --profile path\to\profile.json
@@ -58,9 +57,16 @@ Mode A：
 6. `_cutout`：`harden_alpha` + `defringe`
 7. `_inpaint_background` → `_save_psd`／圖層 PNG／`_save_clip`
 
-Mode B：在步驟 3 之前用 `_QwenLocator` 取 `characters` 與 `exclude`，SAM 2 出遮罩，`_apply_exclude_boxes` 從前景扣除排除框，再接同一套後段。Qwen 用完 `unload`。
+Mode B：
 
-工作解析度：色塊切分等重步驟用 `work_max_side`（預設 768）縮小，結果以最近鄰或對應插值回原尺寸。模型固定輸入尺寸（seg 640、refine 1024、SAM 1024）屬於權重規格，可以保留；後處理門檻不行改回絕對像素。
+1. `_QwenLocator` 取 `characters`（`bbox_2d` + `points.positive/negative`）與 `exclude`
+2. 每人裁切後，SAM 2 吃語意正負點；缺正點才用 `_sample_positive_points`
+3. `_apply_exclude_boxes` 扣除排除框
+4. `_prepare_characters(..., allow_overlap_split=False)`，接著 ISNet crop refine
+5. `_absorb_residual` → `_assign_exclusive` → cutout／inpaint  
+   Mode B 不跑 `_reassign_limbs`。Qwen 用完 `unload`。
+
+工作解析度：Mode A 色塊切分用 `work_max_side`（預設 768）縮小。模型固定輸入尺寸（seg 640、refine 1024、SAM 1024）屬於權重規格，可以保留；後處理門檻不行改回絕對像素。
 
 ## PipelineConfig 要點
 
@@ -68,7 +74,7 @@ Mode B：在步驟 3 之前用 `_QwenLocator` 取 `characters` 與 `exclude`，S
 - 面積：`min_instance_area_ratio`、`*_area_ratio`
 - 距離：`*_diag_ratio`、`min_seed_distance_width_ratio`
 - 開關：`enable_overlap_split`、`enable_limb_fix`、`enable_hand_fix`、`enable_legacy_patches`
-- Qwen：`qwen_min_pixels`、`qwen_max_pixels`、`qwen_max_new_tokens`、`crop_pad_ratio`
+- Qwen：`qwen_min_pixels`、`qwen_max_pixels`、`qwen_max_new_tokens`、`crop_pad_ratio`、`qwen_sample_points`、`qwen_max_prompt_points`
 
 新參數沿用 ratio／開關，不要新增只對 2500px 圖成立的常數。若必須有下限（例如 kernel 至少 3），用 `max(下限, 比例換算)`，下限保持盡量小。
 
@@ -104,3 +110,4 @@ huggingface-cli download huihui-ai/Huihui-Qwen3-VL-8B-Instruct-abliterated --loc
 - 預設打開 `enable_legacy_patches`
 - 把 See-through／Live2D 拆件／雲端去背接進預設路徑
 - 使用者沒要求時下載 Qwen 或改 `split_layers.py` 取代 v2
+- Mode B 用色塊或 Lab 規則拆人／派手

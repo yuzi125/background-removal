@@ -2,8 +2,8 @@
 - 集中管理設定（Pydantic PipelineConfig），支援 --profile 載入 JSON 設定檔。
 - 所有後處理門檻改以影像對角線 / 面積比例換算，不再寫死絕對像素值。
 - 針對特定圖片的啟發式補丁預設關閉，可透過 CLI flag 開啟。
-- Mode B（本機 uncensored Qwen3-VL + SAM 2）支援同時回傳排除框（exclude，如對話框/音效字），
-  並從前景遮罩扣除，取代寫死的角落粉紅框移除規則。
+- Mode B：Qwen3-VL 負責語意（人物框、排除框、正負點）；SAM 2 + ISNet 負責遮罩與髮絲；
+  後段只做互斥、填洞、去溢色、背景修補。Mode B 不走色塊切分。
 - 全流程重用單一 SAM 2 實例，避免重複載入模型。
 
 用法（PowerShell）::
@@ -90,11 +90,16 @@ QWEN_PROMPT = (
     "Locate every anime or illustration character in this image, "
     "and also locate non-character foreground distractions to exclude "
     "(such as speech bubbles, sound-effect text, or floating icons). "
+    "For each character, give positive points on visible body parts "
+    "(head, torso, and a visible hand if present) and negative points "
+    "on other characters or excluded objects that overlap this character. "
     "Return ONLY a JSON object in this exact format: "
-    '{"characters": [{"bbox_2d": [x1, y1, x2, y2], "label": "short description"}], '
+    '{"characters": [{"bbox_2d": [x1, y1, x2, y2], "label": "short description", '
+    '"points": {"positive": [[x, y], [x, y]], "negative": [[x, y]]}}], '
     '"exclude": [{"bbox_2d": [x1, y1, x2, y2], "label": "type"}]}. '
-    "bbox_2d uses relative coordinates in [0, 1000], "
+    "bbox_2d and points use relative coordinates in [0, 1000], "
     "x1 y1 is top-left and x2 y2 is bottom-right. "
+    "Positive points must lie inside that character bbox. "
     "No markdown, no explanation."
 )
 
@@ -166,11 +171,12 @@ class PipelineConfig(BaseModel):
     # Qwen3-VL / SAM 2 裁切參數
     qwen_min_pixels: int = 256 * 32 * 32
     qwen_max_pixels: int = 1280 * 32 * 32
-    qwen_max_new_tokens: int = 1024
+    qwen_max_new_tokens: int = 1536
     crop_pad_ratio: float = Field(default=0.10, ge=0.0, le=0.5)
     crop_max_side: int = Field(default=1024, ge=256)
     qwen_min_box_area_ratio: float = Field(default=0.008, ge=0.0, le=1.0)
     qwen_sample_points: int = Field(default=3, ge=1, le=9)
+    qwen_max_prompt_points: int = Field(default=6, ge=1, le=12)
 
 
 @dataclass
@@ -443,6 +449,15 @@ class CharacterMask:
     name: str = ""
     front_score: int = 0
     image: Image.Image | None = field(default=None, repr=False)
+
+
+@dataclass
+class QwenCharacter:
+    """Qwen 對單一人物的語意定位。"""
+
+    box: tuple[float, float, float, float]
+    positive: list[tuple[float, float]] = field(default_factory=list)
+    negative: list[tuple[float, float]] = field(default_factory=list)
 
 
 class SplitJob(BaseModel):
@@ -1097,13 +1112,89 @@ def _parse_boxes(
     return boxes
 
 
-def _boxes_from_qwen(
+def _rel_scale(values: list[float]) -> float:
+    return 1000.0 if max(abs(value) for value in values) > 1.5 else 1.0
+
+
+def _parse_point(raw: Any, width: int, height: int) -> tuple[float, float] | None:
+    if not isinstance(raw, (list, tuple)) or len(raw) != 2:
+        return None
+    try:
+        x, y = float(raw[0]), float(raw[1])
+    except (TypeError, ValueError):
+        return None
+    scale = _rel_scale([x, y])
+    px = x / scale * width
+    py = y / scale * height
+    if px < 0.0 or py < 0.0 or px >= width or py >= height:
+        return None
+    return px, py
+
+
+def _point_list(raw: Any) -> list[Any]:
+    if raw is None:
+        return []
+    if isinstance(raw, (list, tuple)) and len(raw) == 2 and not isinstance(raw[0], (list, tuple)):
+        return [raw]
+    if isinstance(raw, list):
+        return raw
+    return []
+
+
+def _points_inside_box(
+    points: list[tuple[float, float]],
+    box: tuple[float, float, float, float],
+    pad_ratio: float,
+) -> list[tuple[float, float]]:
+    x1, y1, x2, y2 = box
+    pad_x = (x2 - x1) * pad_ratio
+    pad_y = (y2 - y1) * pad_ratio
+    kept: list[tuple[float, float]] = []
+    for px, py in points:
+        if (x1 - pad_x) <= px <= (x2 + pad_x) and (y1 - pad_y) <= py <= (y2 + pad_y):
+            kept.append((px, py))
+    return kept
+
+
+def _parse_character_item(
+    item: dict[str, Any],
+    width: int,
+    height: int,
+    cfg: PipelineConfig,
+) -> QwenCharacter | None:
+    boxes = _parse_boxes([item], width, height, cfg.qwen_min_box_area_ratio)
+    if not boxes:
+        return None
+    box = boxes[0]
+    points_obj = item.get("points") if isinstance(item.get("points"), dict) else {}
+    positive_raw = _point_list(
+        points_obj.get("positive", item.get("positive", item.get("pos_points")))
+    )
+    negative_raw = _point_list(
+        points_obj.get("negative", item.get("negative", item.get("neg_points")))
+    )
+    positive: list[tuple[float, float]] = []
+    for raw in positive_raw:
+        point = _parse_point(raw, width, height)
+        if point is not None:
+            positive.append(point)
+    negative: list[tuple[float, float]] = []
+    for raw in negative_raw:
+        point = _parse_point(raw, width, height)
+        if point is not None:
+            negative.append(point)
+    positive = _points_inside_box(positive, box, cfg.crop_pad_ratio)[: cfg.qwen_max_prompt_points]
+    negative = negative[: cfg.qwen_max_prompt_points]
+    return QwenCharacter(box=box, positive=positive, negative=negative)
+
+
+def _characters_from_qwen(
     payload: Any,
     width: int,
     height: int,
     cfg: PipelineConfig,
-) -> tuple[list[tuple[float, float, float, float]], list[tuple[float, float, float, float]]]:
-    """同時解析 characters 框與 exclude（對話框/音效字等）排除框。"""
+) -> tuple[list[QwenCharacter], list[tuple[float, float, float, float]]]:
+    """解析 characters（框 + 正負點）與 exclude 排除框。"""
     char_items: list[dict[str, Any]] = []
     exclude_items: list[dict[str, Any]] = []
 
@@ -1123,9 +1214,25 @@ def _boxes_from_qwen(
                 exclude_items = [item for item in value if isinstance(item, dict)]
                 break
 
-    chars = _parse_boxes(char_items, width, height, cfg.qwen_min_box_area_ratio)
+    characters: list[QwenCharacter] = []
+    for item in char_items:
+        parsed = _parse_character_item(item, width, height, cfg)
+        if parsed is not None:
+            characters.append(parsed)
+    characters.sort(key=lambda item: (item.box[0], item.box[1]))
     excludes = _parse_boxes(exclude_items, width, height, 0.001)
-    return chars, excludes
+    return characters, excludes
+
+
+def _boxes_from_qwen(
+    payload: Any,
+    width: int,
+    height: int,
+    cfg: PipelineConfig,
+) -> tuple[list[tuple[float, float, float, float]], list[tuple[float, float, float, float]]]:
+    """相容舊呼叫：只回人物框與排除框。"""
+    characters, excludes = _characters_from_qwen(payload, width, height, cfg)
+    return [item.box for item in characters], excludes
 
 
 def _expand_box(
@@ -1159,7 +1266,7 @@ def _mask_box(mask: np.ndarray, pad_ratio: float) -> tuple[int, int, int, int] |
 
 
 class _QwenLocator:
-    """本機 uncensored Qwen3-VL-8B。輸出人物框與排除框。"""
+    """本機 uncensored Qwen3-VL-8B。輸出人物框、正負點與排除框。"""
 
     def __init__(self, cfg: PipelineConfig) -> None:
         self.cfg = cfg
@@ -1198,7 +1305,7 @@ class _QwenLocator:
     def locate(
         self,
         image: Image.Image,
-    ) -> tuple[str, list[tuple[float, float, float, float]], list[tuple[float, float, float, float]]]:
+    ) -> tuple[str, list[QwenCharacter], list[tuple[float, float, float, float]]]:
         rgb = image.convert("RGB")
         messages = [
             {
@@ -1257,8 +1364,8 @@ class _QwenLocator:
             payload = _extract_json_payload(raw)
         except json.JSONDecodeError as exc:
             raise SystemExit(f"Qwen 沒有回傳可解析的 JSON：\n{raw}") from exc
-        boxes, excludes = _boxes_from_qwen(payload, rgb.width, rgb.height, self.cfg)
-        return raw, boxes, excludes
+        characters, excludes = _characters_from_qwen(payload, rgb.width, rgb.height, self.cfg)
+        return raw, characters, excludes
 
     def unload(self) -> None:
         self.model = None
@@ -1357,6 +1464,95 @@ def _sample_positive_points(
     return result
 
 
+def _to_crop_point(
+    px: float,
+    py: float,
+    crop_box: tuple[int, int, int, int],
+    scale: float,
+    crop_w: int,
+    crop_h: int,
+) -> tuple[int, int] | None:
+    x1, y1, x2, y2 = crop_box
+    if not (x1 <= px < x2 and y1 <= py < y2):
+        return None
+    return (
+        min(max(int(round((px - x1) * scale)), 0), crop_w - 1),
+        min(max(int(round((py - y1) * scale)), 0), crop_h - 1),
+    )
+
+
+def _prompt_points_for_character(
+    character: QwenCharacter,
+    others: list[QwenCharacter],
+    excludes: list[tuple[float, float, float, float]],
+    crop_box: tuple[int, int, int, int],
+    scale: float,
+    crop_w: int,
+    crop_h: int,
+    cfg: PipelineConfig,
+) -> tuple[list[tuple[int, int]], list[int], str]:
+    """組 SAM 正負點。有語意正點就用；否則退回框內幾何採樣。"""
+    other_boxes = [item.box for item in others]
+    source = "qwen"
+    positives = list(character.positive)
+    if not positives:
+        source = "geometry"
+        sampled = _sample_positive_points(
+            character.box,
+            other_boxes,
+            crop_box,
+            scale,
+            crop_w,
+            crop_h,
+            cfg.qwen_sample_points,
+        )
+        points = list(sampled)
+        labels = [1] * len(points)
+    else:
+        points = []
+        labels = []
+        for px, py in positives[: cfg.qwen_max_prompt_points]:
+            mapped = _to_crop_point(px, py, crop_box, scale, crop_w, crop_h)
+            if mapped is None:
+                continue
+            points.append(mapped)
+            labels.append(1)
+        if not points:
+            source = "geometry"
+            sampled = _sample_positive_points(
+                character.box,
+                other_boxes,
+                crop_box,
+                scale,
+                crop_w,
+                crop_h,
+                cfg.qwen_sample_points,
+            )
+            points = list(sampled)
+            labels = [1] * len(points)
+
+    negatives: list[tuple[float, float]] = list(character.negative)
+    for other in others:
+        if other.positive:
+            negatives.extend(other.positive)
+        else:
+            negatives.append(((other.box[0] + other.box[2]) * 0.5, (other.box[1] + other.box[3]) * 0.5))
+    for ex1, ey1, ex2, ey2 in excludes:
+        negatives.append(((ex1 + ex2) * 0.5, (ey1 + ey2) * 0.5))
+
+    seen = set(points)
+    for px, py in negatives:
+        mapped = _to_crop_point(px, py, crop_box, scale, crop_w, crop_h)
+        if mapped is None or mapped in seen:
+            continue
+        points.append(mapped)
+        labels.append(0)
+        seen.add(mapped)
+        if len(points) >= cfg.qwen_max_prompt_points * 2:
+            break
+    return points, labels, source
+
+
 def _detect_with_qwen(
     image: Image.Image,
     rgb: np.ndarray,
@@ -1364,15 +1560,15 @@ def _detect_with_qwen(
     sam: _Sam2,
     cfg: PipelineConfig,
 ) -> tuple[list[CharacterMask], list[tuple[float, float, float, float]]]:
-    raw, boxes, excludes = locator.locate(image)
+    raw, characters, excludes = locator.locate(image)
     locator.unload()
-    if not boxes:
+    if not characters:
         raise SystemExit(f"Qwen 沒有找到人物。原始回覆：\n{raw}")
-    print(f"Qwen 找到 {len(boxes)} 人，排除區 {len(excludes)} 處", flush=True)
+    print(f"Qwen 找到 {len(characters)} 人，排除區 {len(excludes)} 處", flush=True)
     height, width = rgb.shape[:2]
-    centers = [((box[0] + box[2]) * 0.5, (box[1] + box[3]) * 0.5) for box in boxes]
     detected: list[CharacterMask] = []
-    for index, box in enumerate(boxes):
+    for index, character in enumerate(characters):
+        box = character.box
         crop_box = _expand_box(box, width, height, cfg.crop_pad_ratio)
         x1, y1, x2, y2 = crop_box
         if x2 - x1 < 8 or y2 - y1 < 8:
@@ -1381,29 +1577,24 @@ def _detect_with_qwen(
         crop_small, scale = _resize_longest(crop, cfg.crop_max_side)
         embedding = sam.encode(crop_small)
         crop_h, crop_w = crop_small.shape[:2]
-        other_boxes = [b for i, b in enumerate(boxes) if i != index]
-        points = _sample_positive_points(box, other_boxes, crop_box, scale, crop_w, crop_h, cfg.qwen_sample_points)
-        labels = [1] * len(points)
-        for other, (ox, oy) in enumerate(centers):
-            if other == index or not (x1 <= ox < x2 and y1 <= oy < y2):
-                continue
-            points.append(
-                (
-                    min(max(int(round((ox - x1) * scale)), 0), crop_w - 1),
-                    min(max(int(round((oy - y1) * scale)), 0), crop_h - 1),
-                )
-            )
-            labels.append(0)
-        for ex1, ey1, ex2, ey2 in excludes:
-            ecx, ecy = (ex1 + ex2) * 0.5, (ey1 + ey2) * 0.5
-            if x1 <= ecx < x2 and y1 <= ecy < y2:
-                points.append(
-                    (
-                        min(max(int(round((ecx - x1) * scale)), 0), crop_w - 1),
-                        min(max(int(round((ecy - y1) * scale)), 0), crop_h - 1),
-                    )
-                )
-                labels.append(0)
+        others = [item for i, item in enumerate(characters) if i != index]
+        points, labels, source = _prompt_points_for_character(
+            character,
+            others,
+            excludes,
+            crop_box,
+            scale,
+            crop_w,
+            crop_h,
+            cfg,
+        )
+        if not points or 1 not in labels:
+            print(f"略過沒有正點的 Qwen 框 {index + 1}", flush=True)
+            continue
+        print(
+            f"人物 {index + 1} SAM 提示：正點 {labels.count(1)}、負點 {labels.count(0)}（{source}）",
+            flush=True,
+        )
 
         masks, scores = sam.masks(embedding, points, labels, crop_w, crop_h)
         best = int(np.argmax(scores))
@@ -1446,18 +1637,24 @@ def _prepare_characters(
     cfg: PipelineConfig,
     metrics: ScaleMetrics,
     crop_refine: bool = False,
+    allow_overlap_split: bool = True,
 ) -> list[CharacterMask]:
     substantial = [char for char in detected if float((char.prob >= 0.5).mean()) >= cfg.min_instance_area_ratio]
-    separate = len(substantial) >= 2 and all(
-        _mask_iou(substantial[0].prob >= 0.5, other.prob >= 0.5) < cfg.mask_nms_iou
-        for other in substantial[1:]
-    )
-    if separate:
+    if not allow_overlap_split:
         sources = [(char.score, char.prob >= 0.5, char.prob) for char in substantial]
-    elif substantial:
-        regions = _split_overlapping(substantial[0].prob, rgb, cfg, metrics)
-        sources = [(substantial[0].score, region, substantial[0].prob) for region in regions]
     else:
+        separate = len(substantial) >= 2 and all(
+            _mask_iou(substantial[0].prob >= 0.5, other.prob >= 0.5) < cfg.mask_nms_iou
+            for other in substantial[1:]
+        )
+        if separate:
+            sources = [(char.score, char.prob >= 0.5, char.prob) for char in substantial]
+        elif substantial:
+            regions = _split_overlapping(substantial[0].prob, rgb, cfg, metrics)
+            sources = [(substantial[0].score, region, substantial[0].prob) for region in regions]
+        else:
+            return []
+    if not sources:
         return []
 
     refined: list[CharacterMask] = []
@@ -1835,7 +2032,16 @@ def split_image(job: SplitJob) -> tuple[Path, Path | None, list[CharacterMask]]:
             locator.unload()
         foreground = _apply_exclude_boxes(foreground, excludes)
         print(f"粗分割 {len(detected)} 人", flush=True)
-        refined = _prepare_characters(image, rgb, detected, segmenter, cfg, metrics, crop_refine=True)
+        refined = _prepare_characters(
+            image,
+            rgb,
+            detected,
+            segmenter,
+            cfg,
+            metrics,
+            crop_refine=True,
+            allow_overlap_split=False,
+        )
     else:
         print("偵測人物", flush=True)
         floor = min(cfg.score_threshold, cfg.low_score_floor)
@@ -1847,7 +2053,7 @@ def split_image(job: SplitJob) -> tuple[Path, Path | None, list[CharacterMask]]:
     refined = _absorb_residual(refined, foreground, image, segmenter, cfg, metrics)
     ordered = _assign_exclusive(refined, cfg)
 
-    if cfg.enable_limb_fix or cfg.enable_hand_fix:
+    if job.mode != "b" and (cfg.enable_limb_fix or cfg.enable_hand_fix):
         print("補正遮擋的肢體／手部", flush=True)
         ordered = _reassign_limbs(ordered, rgb, foreground, cfg, metrics, sam)
 
@@ -1953,7 +2159,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--mode",
         choices=("a", "b", "ai"),
         default="a",
-        help="a=既有分割（預設）；b/ai=本機 uncensored Qwen 定位後再 SAM／精修",
+        help="a=既有分割（預設）；b/ai=Qwen 語意定位（框／點／排除）後再 SAM／精修",
     )
     return parser.parse_args(argv)
 
