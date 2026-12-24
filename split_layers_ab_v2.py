@@ -2,7 +2,7 @@
 - 集中管理設定（Pydantic PipelineConfig），支援 --profile 載入 JSON 設定檔。
 - 所有後處理門檻改以影像對角線 / 面積比例換算，不再寫死絕對像素值。
 - 針對特定圖片的啟發式補丁預設關閉，可透過 CLI flag 開啟。
-- Mode B：Qwen3-VL 負責語意（人物框、排除框、正負點）；SAM 2 + ISNet 負責遮罩與髮絲；
+- Mode B：Qwen3-VL 負責語意（人物框、可見部位、遮擋關係、排除框、正負點）；SAM 2 + ISNet 負責遮罩與髮絲；
   後段只做互斥、填洞、去溢色、背景修補。Mode B 不走色塊切分。
   SAM 遮罩先做品質驗證，未通過就改提示或裁切重切，不退回色塊規則。
 - 全流程重用單一 SAM 2 實例，避免重複載入模型。
@@ -92,17 +92,22 @@ QWEN_PROMPT = (
     "Locate every anime or illustration character in this image, "
     "and also locate non-character foreground distractions to exclude "
     "(such as speech bubbles, sound-effect text, or floating icons). "
-    "For each character, give up to three positive points on visible body parts. "
-    "Put the head point first if visible, otherwise start with a distinctive visible part. "
-    "Also give negative points "
-    "on other characters or excluded objects that overlap this character. "
+    "For each character, list only actually visible body parts. "
+    "Do not guess hidden or occluded limbs. "
+    "Give one point on each visible part, and put the head first if it is visible. "
+    "Also give negative points on other characters or excluded objects that overlap this character. "
+    "If characters overlap, record who is in front of whom. "
     "Return ONLY a JSON object in this exact format: "
-    '{"characters": [{"bbox_2d": [x1, y1, x2, y2], "label": "short description", '
-    '"points": {"positive": [[x, y], [x, y], [x, y]], "negative": [[x, y]]}}], '
+    '{"characters": [{"id": "character_1", "bbox_2d": [x1, y1, x2, y2], '
+    '"label": "short description", '
+    '"visible_parts": [{"part": "head", "point": [x, y]}, {"part": "torso", "point": [x, y]}], '
+    '"points": {"positive": [[x, y]], "negative": [[x, y]]}, '
+    '"occlusion_relations": [{"other_id": "character_2", "relation": "occludes"}]}], '
     '"exclude": [{"bbox_2d": [x1, y1, x2, y2], "label": "type"}]}. '
+    "relation is one of occludes, occluded_by, or overlaps. "
     "bbox_2d and points use relative coordinates in [0, 1000], "
     "x1 y1 is top-left and x2 y2 is bottom-right. "
-    "Positive points must lie inside that character bbox. "
+    "Visible-part points and positive points must lie inside that character bbox. "
     "No markdown, no explanation."
 )
 
@@ -176,12 +181,13 @@ class PipelineConfig(BaseModel):
     # Qwen3-VL / SAM 2 裁切參數
     qwen_min_pixels: int = 256 * 32 * 32
     qwen_max_pixels: int = 1280 * 32 * 32
-    qwen_max_new_tokens: int = 1536
+    qwen_max_new_tokens: int = 2048
     crop_pad_ratio: float = Field(default=0.10, ge=0.0, le=0.5)
     crop_max_side: int = Field(default=1024, ge=256)
     qwen_min_box_area_ratio: float = Field(default=0.008, ge=0.0, le=1.0)
     qwen_sample_points: int = Field(default=3, ge=1, le=9)
-    qwen_max_prompt_points: int = Field(default=6, ge=1, le=12)
+    qwen_max_prompt_points: int = Field(default=8, ge=1, le=12)
+    qwen_max_visible_parts: int = Field(default=6, ge=1, le=12)
     qwen_min_box_cover: float = Field(default=0.25, ge=0.0, le=1.0)
     enable_mask_retry: bool = True
     mask_min_own_cover: float = Field(default=1.0, ge=0.0, le=1.0)
@@ -190,6 +196,11 @@ class PipelineConfig(BaseModel):
     mask_max_exclude_leak: float = Field(default=0.08, ge=0.0, le=1.0)
     mask_max_conflict_ratio: float = Field(default=0.22, ge=0.0, le=1.0)
     crop_retry_pad_ratio: float = Field(default=0.22, ge=0.0, le=0.6)
+    assign_conf_margin: float = Field(default=0.08, ge=0.0, le=1.0)
+    refine_uncertain_diag_ratio: float = Field(default=0.008, ge=0.001)
+    refine_core_threshold: float = Field(default=0.70, ge=0.0, le=1.0)
+    exclude_protect_diag_ratio: float = Field(default=0.012, ge=0.0)
+    debug_dir: Path | None = None
 
 
 @dataclass
@@ -209,6 +220,7 @@ class ScaleMetrics:
     hand_min_votes: int
     small_kernel: int
     med_kernel: int
+    uncertain_kernel: int
 
     @classmethod
     def from_shape(cls, height: int, width: int, cfg: PipelineConfig) -> "ScaleMetrics":
@@ -233,6 +245,7 @@ class ScaleMetrics:
             hand_min_votes=max(15, int(area * cfg.hand_min_votes_area_ratio)),
             small_kernel=odd(diag * cfg.dilate_kernel_diag_ratio, 3),
             med_kernel=odd(diag * cfg.dilate_kernel_diag_ratio * 1.6, 5),
+            uncertain_kernel=odd(diag * cfg.refine_uncertain_diag_ratio, 3),
         )
 
 
@@ -463,6 +476,28 @@ class CharacterMask:
     front_score: int = 0
     seeds: list[tuple[float, float]] = field(default_factory=list)
     image: Image.Image | None = field(default=None, repr=False)
+    logit: np.ndarray | None = field(default=None, repr=False)
+    retry_count: int = 0
+    quality_reasons: tuple[str, ...] = ()
+    character_id: str = ""
+    occludes_ids: tuple[str, ...] = ()
+
+
+@dataclass
+class VisiblePart:
+    """Qwen 標出的可見部位點。"""
+
+    name: str
+    point: tuple[float, float]
+
+
+@dataclass
+class OcclusionRelation:
+    """人物之間的前後遮擋。"""
+
+    other_id: str
+    relation: str
+    part: str = ""
 
 
 @dataclass
@@ -472,6 +507,11 @@ class QwenCharacter:
     box: tuple[float, float, float, float]
     positive: list[tuple[float, float]] = field(default_factory=list)
     negative: list[tuple[float, float]] = field(default_factory=list)
+    character_id: str = ""
+    label: str = ""
+    parts: list[VisiblePart] = field(default_factory=list)
+    occlusions: list[OcclusionRelation] = field(default_factory=list)
+    occludes_ids: tuple[str, ...] = ()
 
 
 @dataclass
@@ -498,8 +538,9 @@ class MaskQuality:
     def passed(self) -> bool:
         return not self.reasons
 
-    def rank(self) -> tuple[float, int, float, float, float, float, float]:
+    def rank(self) -> tuple[float, float, int, float, float, float, float, float]:
         return (
+            1.0 if self.passed else 0.0,
             self.own_cover,
             -self.foreign_hits,
             -self.conflict_ratio,
@@ -705,22 +746,35 @@ def _absorb_residual(
             grown.append(CharacterMask(score=0.0, prob=np.where(keep, prob, 0.0)))
             continue
         if not allow_new_instances:
-            owner = np.full(component.shape, -1, np.int32)
-            best_dist = np.full(component.shape, np.inf, np.float32)
-            for index in touching:
-                dist = mask_dist[index]
-                closer = component & (dist < best_dist)
-                owner[closer] = index
-                best_dist[closer] = dist[closer]
-            for index in touching:
-                extra = np.where(owner == index, foreground.astype(np.float32) / 255.0, 0.0)
-                chars[index].prob = np.maximum(chars[index].prob, extra)
+            if len(touching) != 1:
+                continue
+            extra = np.where(component, foreground.astype(np.float32) / 255.0, 0.0)
+            chars[touching[0]].prob = np.maximum(chars[touching[0]].prob, extra)
             continue
         adjacent = component & dilated[best]
         extra = np.where(adjacent, foreground.astype(np.float32) / 255.0, 0.0)
         chars[best].prob = np.maximum(chars[best].prob, extra)
     chars.extend(grown)
     return chars
+
+
+def _inherit_semantics(prepared: list[CharacterMask], sources: list[CharacterMask]) -> None:
+    unused = list(sources)
+    for char in prepared:
+        if not unused:
+            break
+        match = max(
+            unused,
+            key=lambda src: (
+                sum(1 for seed in char.seeds if seed in src.seeds),
+                _iou(char.box, src.box),
+            ),
+        )
+        unused.remove(match)
+        char.character_id = match.character_id
+        char.occludes_ids = match.occludes_ids
+        if not char.seeds:
+            char.seeds = list(match.seeds)
 
 
 def _character_seeds(char: CharacterMask) -> list[tuple[float, float]]:
@@ -735,12 +789,14 @@ def _character_seeds(char: CharacterMask) -> list[tuple[float, float]]:
 def _assign_exclusive(chars: list[CharacterMask], cfg: PipelineConfig) -> list[CharacterMask]:
     if not chars:
         return []
-    stack = np.stack([char.prob for char in chars], axis=0)
-    peak = stack.max(axis=0)
+    probs = np.stack([char.prob for char in chars], axis=0)
+    confs = np.stack([_assignment_confidence(char, cfg) for char in chars], axis=0)
+    peak = probs.max(axis=0)
     valid = peak >= cfg.refine_threshold
-    claimed = stack >= cfg.refine_threshold
+    claimed = probs >= cfg.refine_threshold
     contested = claimed.sum(axis=0) >= 2
     seed_dist = []
+    support = []
     height, width = peak.shape
     for char in chars:
         seeds = _character_seeds(char)
@@ -752,12 +808,65 @@ def _assign_exclusive(chars: list[CharacterMask], cfg: PipelineConfig) -> list[C
         if not seeds:
             marker[char.prob >= cfg.refine_threshold] = 0
         seed_dist.append(cv2.distanceTransform(marker, cv2.DIST_L2, 5))
+        support.append(_seed_component(char.prob >= cfg.refine_threshold, seeds))
     distances = np.stack(seed_dist, axis=0)
+    supports = np.stack(support, axis=0)
     distances = np.where(claimed, distances, np.inf)
-    winner = np.argmin(distances, axis=0)
-    # 只有一個人佔住的像素，仍歸原本那一個人。
+    winner = np.full(peak.shape, -1, dtype=np.int32)
     sole = claimed.sum(axis=0) == 1
     winner = np.where(sole, np.argmax(claimed, axis=0), winner)
+
+    if np.any(contested):
+        masked_conf = np.where(claimed, confs, -np.inf)
+        best_conf = masked_conf.max(axis=0)
+        best_idx = np.argmax(masked_conf, axis=0)
+        ordered_conf = np.sort(masked_conf, axis=0)
+        second_conf = ordered_conf[-2]
+        delta = np.zeros_like(best_conf)
+        valid_pair = contested & np.isfinite(best_conf) & np.isfinite(second_conf)
+        np.subtract(best_conf, second_conf, out=delta, where=valid_pair)
+        confident = valid_pair & (delta >= cfg.assign_conf_margin)
+        winner = np.where(confident, best_idx, winner)
+
+        undecided = contested & (winner < 0)
+        if np.any(undecided):
+            id_to_index = {
+                char.character_id: index
+                for index, char in enumerate(chars)
+                if char.character_id
+            }
+            front = np.zeros_like(claimed)
+            for index, char in enumerate(chars):
+                targets = [
+                    id_to_index[other_id]
+                    for other_id in char.occludes_ids
+                    if other_id in id_to_index
+                ]
+                if not targets:
+                    continue
+                covers_other = np.zeros(peak.shape, dtype=bool)
+                covered_by_other = np.zeros(peak.shape, dtype=bool)
+                for other in targets:
+                    covers_other |= claimed[other]
+                for other_index, other in enumerate(chars):
+                    if char.character_id and char.character_id in other.occludes_ids:
+                        covered_by_other |= claimed[other_index]
+                front[index] = claimed[index] & covers_other & ~covered_by_other
+            unique_front = undecided & (front.sum(axis=0) == 1)
+            winner = np.where(unique_front, np.argmax(front, axis=0), winner)
+
+        undecided = contested & (winner < 0)
+        support_count = (supports & claimed).sum(axis=0)
+        unique_support = undecided & (support_count == 1)
+        winner = np.where(unique_support, np.argmax(supports & claimed, axis=0), winner)
+
+        still = contested & (winner < 0)
+        supported_claim = claimed & supports
+        multi_support = still & (supported_claim.sum(axis=0) >= 2)
+        support_dist = np.where(supported_claim, distances, np.inf)
+        winner = np.where(multi_support, np.argmin(support_dist, axis=0), winner)
+        # 信心接近且沒有語意佐證的爭議像素保持未決，不硬分給最近種子。
+
     kept: list[CharacterMask] = []
     min_area = cfg.min_instance_area_ratio * peak.size * 0.25
     for index, char in enumerate(chars):
@@ -768,7 +877,9 @@ def _assign_exclusive(chars: list[CharacterMask], cfg: PipelineConfig) -> list[C
             continue
         if int(owned.sum()) == 0:
             continue
-        char.prob = np.where(owned, peak, 0.0).astype(np.float32)
+        char.prob = np.where(owned, char.prob, 0.0).astype(np.float32)
+        if char.logit is not None:
+            char.logit = np.where(owned, char.logit, -32.0).astype(np.float32)
         char.front_score += int(np.count_nonzero(owned & contested))
         ys, xs = np.nonzero(owned)
         char.box = (float(xs.min()), float(ys.min()), float(xs.max()), float(ys.max()))
@@ -776,7 +887,14 @@ def _assign_exclusive(chars: list[CharacterMask], cfg: PipelineConfig) -> list[C
     named = sorted(kept, key=lambda char: (char.box[0], char.box[1]))
     for index, char in enumerate(named, start=1):
         char.name = f"人物{index}"
-    return sorted(kept, key=lambda char: (char.front_score, -int((char.prob > 0).sum())))
+    return sorted(
+        kept,
+        key=lambda char: (
+            len(char.occludes_ids),
+            char.front_score,
+            -int((char.prob > 0).sum()),
+        ),
+    )
 
 
 def _recover_unassigned_foreground(
@@ -795,7 +913,9 @@ def _recover_unassigned_foreground(
     count, labels = cv2.connectedComponents(unassigned.astype(np.uint8), connectivity=8)
     nearest = np.full(foreground.shape, np.inf, dtype=np.float32)
     owners = np.zeros(foreground.shape, dtype=np.int32)
+    support_count = np.zeros(count, dtype=np.int32)
     kernel = np.ones((3, 3), dtype=np.uint8)
+    candidates: list[tuple[int, np.ndarray, np.ndarray]] = []
     for index, char in enumerate(chars, start=1):
         body = (char.prob > 0).astype(np.uint8)
         if not np.any(body):
@@ -812,13 +932,18 @@ def _recover_unassigned_foreground(
         supported[0] = False
         if not np.any(supported):
             continue
+        support_count[supported] += 1
+        candidates.append((index, body, supported))
 
+    for index, body, supported in candidates:
+        char = chars[index - 1]
         x1, y1, x2, y2 = char.box
         reach = max(math.sqrt(2), cfg.residual_reach_ratio * math.hypot(
             x2 - x1 + 1, y2 - y1 + 1,
         ))
         distance = cv2.distanceTransform(1 - body, cv2.DIST_L2, cv2.DIST_MASK_5)
-        take = supported[labels] & (distance <= reach) & (distance < nearest)
+        unique = support_count[labels] == 1 if len(chars) >= 2 else supported[labels]
+        take = supported[labels] & unique & (distance <= reach) & (distance < nearest)
         owners[take] = index
         nearest[take] = distance[take]
 
@@ -1367,6 +1492,214 @@ def _points_inside_box(
     return kept
 
 
+_PART_ALIASES = {
+    "head": "head",
+    "face": "head",
+    "頭": "head",
+    "臉": "head",
+    "hair": "hair",
+    "髮": "hair",
+    "頭髮": "hair",
+    "torso": "torso",
+    "chest": "torso",
+    "body": "torso",
+    "軀幹": "torso",
+    "胸": "torso",
+    "身體": "torso",
+    "arm": "arm",
+    "手": "arm",
+    "臂": "arm",
+    "手臂": "arm",
+    "hand": "hand",
+    "手掌": "hand",
+    "leg": "leg",
+    "腿": "leg",
+    "foot": "foot",
+    "腳": "foot",
+}
+_PART_ORDER = {
+    "head": 0,
+    "hair": 1,
+    "torso": 2,
+    "arm": 3,
+    "hand": 4,
+    "leg": 5,
+    "foot": 6,
+}
+_OCCLUDE_FRONT = {"occludes", "in_front_of", "covers", "front", "遮擋", "在前"}
+_OCCLUDE_BACK = {"occluded_by", "behind", "covered_by", "occluded", "被遮擋", "在後"}
+
+
+def _normalize_part_name(raw: Any) -> str:
+    text = str(raw or "part").strip().casefold()
+    return _PART_ALIASES.get(text, text or "part")
+
+
+def _normalize_relation(raw: Any) -> str:
+    text = str(raw or "").strip().casefold().replace(" ", "_")
+    if text in _OCCLUDE_FRONT:
+        return "occludes"
+    if text in _OCCLUDE_BACK:
+        return "occluded_by"
+    if text in {"overlaps", "overlap", "overlapping", "重疊"}:
+        return "overlaps"
+    return text
+
+
+def _unique_points(points: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    kept: list[tuple[float, float]] = []
+    seen: set[tuple[int, int]] = set()
+    for px, py in points:
+        key = (int(round(px)), int(round(py)))
+        if key in seen:
+            continue
+        seen.add(key)
+        kept.append((px, py))
+    return kept
+
+
+def _parse_visible_parts(
+    item: dict[str, Any],
+    width: int,
+    height: int,
+    box: tuple[float, float, float, float],
+    cfg: PipelineConfig,
+) -> list[VisiblePart]:
+    raw_parts = item.get("visible_parts", item.get("parts", item.get("body_parts")))
+    if not isinstance(raw_parts, list):
+        return []
+    parsed: list[VisiblePart] = []
+    for raw in raw_parts:
+        name = "part"
+        point_raw: Any = raw
+        if isinstance(raw, dict):
+            name = _normalize_part_name(raw.get("part", raw.get("name", raw.get("label"))))
+            point_raw = raw.get("point", raw.get("xy", raw.get("coord")))
+        point = _parse_point(point_raw, width, height)
+        if point is None:
+            continue
+        if not _points_inside_box([point], box, cfg.crop_pad_ratio):
+            continue
+        parsed.append(VisiblePart(name=name, point=point))
+    parsed.sort(key=lambda part: (_PART_ORDER.get(part.name, 9), part.point[1], part.point[0]))
+    unique: list[VisiblePart] = []
+    seen: set[tuple[int, int]] = set()
+    for part in parsed:
+        key = (int(round(part.point[0])), int(round(part.point[1])))
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(part)
+        if len(unique) >= cfg.qwen_max_visible_parts:
+            break
+    return unique
+
+
+def _parse_occlusion_item(raw: Any) -> OcclusionRelation | None:
+    if not isinstance(raw, dict):
+        return None
+    other = raw.get(
+        "other_id",
+        raw.get("other", raw.get("target_id", raw.get("target", raw.get("character")))),
+    )
+    if other is None and raw.get("other_index") is not None:
+        other = raw.get("other_index")
+    if other is None:
+        return None
+    relation = _normalize_relation(raw.get("relation", raw.get("type", raw.get("rel"))))
+    if relation not in {"occludes", "occluded_by", "overlaps"}:
+        return None
+    part = _normalize_part_name(raw.get("part", "")) if raw.get("part") else ""
+    return OcclusionRelation(other_id=str(other).strip(), relation=relation, part=part)
+
+
+def _character_key_map(characters: list[QwenCharacter]) -> dict[str, QwenCharacter]:
+    mapping: dict[str, QwenCharacter] = {}
+    for index, character in enumerate(characters, start=1):
+        keys = {
+            character.character_id,
+            character.character_id.casefold(),
+            str(index),
+            f"character_{index}",
+            character.label.casefold(),
+        }
+        for key in keys:
+            if key:
+                mapping[key] = character
+    return mapping
+
+
+def _lookup_character(
+    token: str,
+    characters: list[QwenCharacter],
+    mapping: dict[str, QwenCharacter],
+) -> QwenCharacter | None:
+    text = token.strip()
+    if not text:
+        return None
+    found = mapping.get(text) or mapping.get(text.casefold())
+    if found is not None:
+        return found
+    digits = re.sub(r"[^0-9]", "", text)
+    if digits:
+        return mapping.get(digits) or mapping.get(f"character_{int(digits)}")
+    lowered = text.casefold()
+    matches = [item for item in characters if item.label and lowered in item.label.casefold()]
+    if len(matches) == 1:
+        return matches[0]
+    return None
+
+
+def _add_occlusion(front: QwenCharacter, back: QwenCharacter) -> None:
+    if front is back or not back.character_id:
+        return
+    ids = list(front.occludes_ids)
+    if back.character_id not in ids:
+        ids.append(back.character_id)
+        front.occludes_ids = tuple(ids)
+
+
+def _resolve_occlusions(characters: list[QwenCharacter], payload: Any) -> None:
+    mapping = _character_key_map(characters)
+    for character in characters:
+        for relation in character.occlusions:
+            other = _lookup_character(relation.other_id, characters, mapping)
+            if other is None:
+                continue
+            if relation.relation == "occludes":
+                _add_occlusion(character, other)
+            elif relation.relation == "occluded_by":
+                _add_occlusion(other, character)
+    if not isinstance(payload, dict):
+        return
+    raw_global = payload.get("occlusion_relations", payload.get("occlusions"))
+    if not isinstance(raw_global, list):
+        return
+    for raw in raw_global:
+        if not isinstance(raw, dict):
+            continue
+        front_token = raw.get("front", raw.get("occluder", raw.get("a")))
+        back_token = raw.get("back", raw.get("occluded", raw.get("b")))
+        if front_token is not None and back_token is not None:
+            front = _lookup_character(str(front_token), characters, mapping)
+            back = _lookup_character(str(back_token), characters, mapping)
+            if front is not None and back is not None:
+                _add_occlusion(front, back)
+            continue
+        parsed = _parse_occlusion_item(raw)
+        owner_token = raw.get("id", raw.get("character_id", raw.get("from")))
+        if parsed is None or owner_token is None:
+            continue
+        owner = _lookup_character(str(owner_token), characters, mapping)
+        other = _lookup_character(parsed.other_id, characters, mapping)
+        if owner is None or other is None:
+            continue
+        if parsed.relation == "occludes":
+            _add_occlusion(owner, other)
+        elif parsed.relation == "occluded_by":
+            _add_occlusion(other, owner)
+
+
 def _parse_character_item(
     item: dict[str, Any],
     width: int,
@@ -1382,7 +1715,10 @@ def _parse_character_item(
         points_obj.get("positive", item.get("positive", item.get("pos_points")))
     )
     negative_raw = _point_list(
-        points_obj.get("negative", item.get("negative", item.get("neg_points")))
+        points_obj.get(
+            "negative",
+            item.get("negative", item.get("neg_points", item.get("negative_points"))),
+        )
     )
     positive: list[tuple[float, float]] = []
     for raw in positive_raw:
@@ -1394,9 +1730,30 @@ def _parse_character_item(
         point = _parse_point(raw, width, height)
         if point is not None:
             negative.append(point)
-    positive = _points_inside_box(positive, box, cfg.crop_pad_ratio)[: cfg.qwen_max_prompt_points]
+    parts = _parse_visible_parts(item, width, height, box, cfg)
+    positive = _unique_points(
+        [part.point for part in parts]
+        + _points_inside_box(positive, box, cfg.crop_pad_ratio)
+    )[: cfg.qwen_max_prompt_points]
     negative = negative[: cfg.qwen_max_prompt_points]
-    return QwenCharacter(box=box, positive=positive, negative=negative)
+    occlusions: list[OcclusionRelation] = []
+    raw_rel = item.get("occlusion_relations", item.get("occlusions"))
+    if isinstance(raw_rel, list):
+        for raw in raw_rel:
+            parsed = _parse_occlusion_item(raw)
+            if parsed is not None:
+                occlusions.append(parsed)
+    character_id = str(item.get("id", item.get("character_id", ""))).strip()
+    label = str(item.get("label", item.get("description", ""))).strip()
+    return QwenCharacter(
+        box=box,
+        positive=positive,
+        negative=negative,
+        character_id=character_id,
+        label=label,
+        parts=parts,
+        occlusions=occlusions,
+    )
 
 
 def _characters_from_qwen(
@@ -1405,7 +1762,7 @@ def _characters_from_qwen(
     height: int,
     cfg: PipelineConfig,
 ) -> tuple[list[QwenCharacter], list[tuple[float, float, float, float]]]:
-    """解析 characters（框 + 正負點）與 exclude 排除框。"""
+    """解析 characters（框、可見部位、遮擋、正負點）與 exclude 排除框。"""
     char_items: list[dict[str, Any]] = []
     exclude_items: list[dict[str, Any]] = []
 
@@ -1431,6 +1788,12 @@ def _characters_from_qwen(
         if parsed is not None:
             characters.append(parsed)
     characters.sort(key=lambda item: (item.box[0], item.box[1]))
+    used_ids: set[str] = set()
+    for index, character in enumerate(characters, start=1):
+        if not character.character_id or character.character_id in used_ids:
+            character.character_id = f"character_{index}"
+        used_ids.add(character.character_id)
+    _resolve_occlusions(characters, payload)
     excludes = _parse_boxes(exclude_items, width, height, 0.001)
     return characters, excludes
 
@@ -1605,6 +1968,16 @@ class _Sam2:
             sess_options=options,
             providers=["CPUExecutionProvider"],
         )
+        input_names = [item.name for item in self.decoder.get_inputs()]
+        self.supports_box_prompt = any("box" in name.casefold() for name in input_names)
+        if self.supports_box_prompt:
+            print("SAM decoder 具名 box 輸入，後續可接框提示", flush=True)
+        else:
+            print(
+                "SAM decoder 僅見 point_coords／point_labels；"
+                "未驗證 label 2/3 是否等於 box prompt，本輪維持點提示",
+                flush=True,
+            )
 
     def encode(self, rgb: np.ndarray) -> dict[str, np.ndarray]:
         resized = cv2.resize(rgb, (SAM_SIZE, SAM_SIZE), interpolation=cv2.INTER_LINEAR)
@@ -1638,8 +2011,23 @@ class _Sam2:
         values = dict(zip(names, self.decoder.run(names, feeds), strict=True))
         masks = values["masks"]
         scores = np.asarray(values["iou_predictions"], dtype=np.float32).ravel()
-        binary = [cv2.resize(masks[0, index], (width, height)) > 0 for index in range(masks.shape[1])]
-        return binary, scores
+        logits = [
+            cv2.resize(masks[0, index], (width, height), interpolation=cv2.INTER_LINEAR).astype(np.float32)
+            for index in range(masks.shape[1])
+        ]
+        return logits, scores
+
+
+def _sam_binary_masks(
+    sam: "_Sam2",
+    embedding: dict[str, np.ndarray],
+    points: list[tuple[int, int]],
+    labels: list[int],
+    width: int,
+    height: int,
+) -> tuple[list[np.ndarray], np.ndarray]:
+    logits, scores = sam.masks(embedding, points, labels, width, height)
+    return [logit > 0 for logit in logits], scores
 
 
 def _box_region(
@@ -1819,6 +2207,8 @@ def _supplement_positive_points(
     unique = region.copy()
     for other in others:
         unique &= ~_box_region(shape, other.box)
+    if others and not np.any(unique):
+        return positives
     if np.any(unique):
         region = unique
     if solid_fg is not None:
@@ -1867,14 +2257,64 @@ def _full_mask_from_crop(
     width: int,
 ) -> np.ndarray:
     x1, y1, x2, y2 = crop_box
+    source = mask_small > 0 if np.issubdtype(mask_small.dtype, np.floating) else mask_small.astype(np.uint8)
     mask_crop = cv2.resize(
-        mask_small.astype(np.uint8),
+        source.astype(np.uint8),
         (x2 - x1, y2 - y1),
         interpolation=cv2.INTER_NEAREST,
     ) > 0
     full = np.zeros((height, width), dtype=bool)
     full[y1:y2, x1:x2] = mask_crop
     return full
+
+
+def _full_logit_from_crop(
+    logit_small: np.ndarray,
+    crop_box: tuple[int, int, int, int],
+    height: int,
+    width: int,
+) -> np.ndarray:
+    x1, y1, x2, y2 = crop_box
+    logit_crop = cv2.resize(
+        logit_small.astype(np.float32),
+        (x2 - x1, y2 - y1),
+        interpolation=cv2.INTER_LINEAR,
+    )
+    full = np.full((height, width), -32.0, dtype=np.float32)
+    full[y1:y2, x1:x2] = logit_crop
+    return full
+
+
+def _logit_to_prob(logit: np.ndarray) -> np.ndarray:
+    return _sigmoid(logit.astype(np.float32))
+
+
+def _assignment_confidence(char: CharacterMask, cfg: PipelineConfig) -> np.ndarray:
+    if char.logit is not None:
+        conf = _logit_to_prob(char.logit)
+    else:
+        conf = np.clip(char.prob.astype(np.float32), 0.0, 1.0)
+    return np.clip(conf, 0.0, 1.0).astype(np.float32)
+
+
+def _seed_component(mask: np.ndarray, seeds: list[tuple[float, float]]) -> np.ndarray:
+    binary = mask.astype(bool)
+    if not np.any(binary):
+        return binary
+    count, labels = cv2.connectedComponents(binary.astype(np.uint8), connectivity=8)
+    if count <= 1:
+        return binary
+    height, width = binary.shape
+    keep = np.zeros(count, dtype=bool)
+    for px, py in seeds:
+        x = min(max(int(round(px)), 0), width - 1)
+        y = min(max(int(round(py)), 0), height - 1)
+        label = int(labels[y, x])
+        if label > 0:
+            keep[label] = True
+    if not np.any(keep):
+        return binary
+    return keep[labels]
 
 
 def _exclude_union(
@@ -1981,17 +2421,18 @@ def _select_sam_mask(
     solid_fg: np.ndarray | None = None,
     excludes: list[tuple[float, float, float, float]] | None = None,
     other_masks: list[np.ndarray] | None = None,
-) -> tuple[np.ndarray, float, MaskQuality]:
+) -> tuple[np.ndarray, float, MaskQuality, np.ndarray]:
     """在 SAM 的多張候選裡，依品質分數挑選，而不是只看 IoU。"""
     best_mask: np.ndarray | None = None
+    best_logit: np.ndarray | None = None
     best_score = -1.0
     best_quality: MaskQuality | None = None
     best_key: tuple[float, ...] | None = None
     for mask, score in zip(masks, scores, strict=True):
-        full = _full_mask_from_crop(mask, crop_box, height, width)
-        punched = _punch_excludes_from_mask(full, excludes or [], positives)
+        full_logit = _full_logit_from_crop(mask.astype(np.float32), crop_box, height, width)
+        full = full_logit > 0
         quality = _evaluate_mask_quality(
-            punched,
+            full,
             positives,
             foreign,
             box,
@@ -2003,16 +2444,19 @@ def _select_sam_mask(
         key = quality.rank() + (float(score),)
         if best_key is None or key > best_key:
             best_key = key
+            punched = _punch_excludes_from_mask(full, excludes or [], positives)
+            punched_logit = np.where(punched, full_logit, -32.0).astype(np.float32)
             best_mask = punched
+            best_logit = punched_logit
             best_score = float(score)
             best_quality = quality
-    if best_mask is None or best_quality is None:
+    if best_mask is None or best_quality is None or best_logit is None:
         empty = np.zeros((height, width), dtype=bool)
         quality = _evaluate_mask_quality(
             empty, positives, foreign, box, cfg, solid_fg, excludes, other_masks
         )
-        return empty, 0.0, quality
-    return best_mask, best_score, best_quality
+        return empty, 0.0, quality, np.full((height, width), -32.0, dtype=np.float32)
+    return best_mask, best_score, best_quality, best_logit
 
 
 def _character_negatives(
@@ -2098,12 +2542,16 @@ def _prompt_points_for_character(
     shape: tuple[int, int] | None = None,
     solid_fg: np.ndarray | None = None,
     extra_negatives: list[tuple[float, float]] | None = None,
+    extra_positives: list[tuple[float, float]] | None = None,
     positive_only: bool = False,
 ) -> tuple[list[tuple[int, int]], list[int], str, list[tuple[float, float]]]:
     """組 SAM 正負點。有語意正點就用；否則退回框內幾何採樣。"""
     other_boxes = [item.box for item in others]
     source = "qwen"
-    positives = _supplement_positive_points(character, others, cfg, shape, solid_fg)
+    positives = _unique_points(
+        list(extra_positives or [])
+        + _supplement_positive_points(character, others, cfg, shape, solid_fg)
+    )[: cfg.qwen_max_prompt_points]
     points: list[tuple[int, int]] = []
     labels: list[int] = []
     if not positives:
@@ -2237,9 +2685,12 @@ class _CharacterSeg:
     embedding: dict[str, np.ndarray]
     source: str
     mask: np.ndarray
+    logit: np.ndarray
     score: float
     quality: MaskQuality
     positives: list[tuple[float, float]]
+    initial_mask: np.ndarray | None = None
+    retry_count: int = 0
 
 
 def _run_character_sam(
@@ -2259,7 +2710,7 @@ def _run_character_sam(
     solid_fg: np.ndarray | None,
     excludes: list[tuple[float, float, float, float]],
     other_masks: list[np.ndarray] | None = None,
-) -> tuple[np.ndarray, float, MaskQuality]:
+) -> tuple[np.ndarray, float, MaskQuality, np.ndarray]:
     masks, scores = sam.masks(embedding, points, labels, crop_w, crop_h)
     return _select_sam_mask(
         masks,
@@ -2292,6 +2743,7 @@ def _segment_character(
     index: int,
     other_masks: list[np.ndarray] | None = None,
     extra_negatives: list[tuple[float, float]] | None = None,
+    extra_positives: list[tuple[float, float]] | None = None,
     pad_ratio: float | None = None,
 ) -> _CharacterSeg | None:
     height, width = rgb.shape[:2]
@@ -2317,6 +2769,7 @@ def _segment_character(
         (height, width),
         solid_fg,
         extra_negatives,
+        extra_positives,
     )
     if not points or 1 not in labels:
         print(f"略過沒有正點的 Qwen 框 {index + 1}", flush=True)
@@ -2327,7 +2780,7 @@ def _segment_character(
     )
     foreign = [point for other in others for point in other.positive]
     own_points = character.positive or positives
-    chosen, chosen_score, quality = _run_character_sam(
+    chosen, chosen_score, quality, chosen_logit = _run_character_sam(
         sam,
         embedding,
         points,
@@ -2356,16 +2809,40 @@ def _segment_character(
         embedding=embedding,
         source=source,
         mask=chosen,
+        logit=chosen_logit,
         score=chosen_score,
         quality=quality,
         positives=own_points,
+        initial_mask=chosen.copy(),
     )
-    if not cfg.enable_mask_retry or quality.passed:
+    clipped = _mask_clipped_by_crop(chosen, crop_box)
+    missing_parts = [
+        part.point
+        for part in character.parts
+        if _mask_point_hits(chosen, [part.point]) == 0
+    ]
+    if not cfg.enable_mask_retry or (quality.passed and not clipped and not missing_parts):
         return work
 
-    retries: list[tuple[str, dict[str, Any]]] = [
-        ("正點重試", {"positive_only": True}),
-    ]
+    retries: list[tuple[str, dict[str, Any]]] = []
+    overlap_fail = ("吃到別人的正點" in quality.reasons) or ("與其他人重疊過多" in quality.reasons)
+    if missing_parts:
+        retries.append(
+            (
+                "補上可見部位正點",
+                {"extra_positives": list(extra_positives or []) + missing_parts},
+            )
+        )
+    if overlap_fail:
+        conflict_points = list(extra_negatives or [])
+        if other_masks:
+            contested = chosen.copy()
+            for other in other_masks:
+                contested &= other.astype(bool)
+            conflict_points.extend(_mask_anchor_points(contested, 3))
+        retries.append(("衝突區負點重切", {"extra_negatives": conflict_points}))
+    elif not quality.passed and not missing_parts:
+        retries.append(("正點重試", {"positive_only": True}))
     if "吃進排除區" in quality.reasons:
         leak = chosen & _exclude_union(chosen.shape, excludes, own_points)
         leak_points = _mask_anchor_points(leak, 3)
@@ -2375,9 +2852,9 @@ def _segment_character(
                 {"extra_negatives": list(extra_negatives or []) + leak_points},
             )
         )
-    if _mask_clipped_by_crop(chosen, crop_box):
+    if clipped:
         retries.append(("擴大裁切重切", {"pad_ratio": cfg.crop_retry_pad_ratio}))
-    if extra_negatives:
+    if extra_negatives and not overlap_fail:
         retries.append(("加入衝突負點", {"extra_negatives": extra_negatives}))
 
     for reason, options in retries:
@@ -2390,6 +2867,7 @@ def _segment_character(
             retry_encoded = expanded
         retry_crop, retry_scale, retry_w, retry_h, retry_embedding = retry_encoded
         retry_extra = options.get("extra_negatives", extra_negatives)
+        retry_parts = options.get("extra_positives", extra_positives)
         retry_points, retry_labels, _retry_source, retry_positives = _prompt_points_for_character(
             character,
             others,
@@ -2402,11 +2880,13 @@ def _segment_character(
             (height, width),
             solid_fg,
             retry_extra if isinstance(retry_extra, list) else extra_negatives,
+            retry_parts if isinstance(retry_parts, list) else extra_positives,
             positive_only=bool(options.get("positive_only")),
         )
         if not retry_points or 1 not in retry_labels:
             continue
-        retry_mask, retry_score, retry_quality = _run_character_sam(
+        work.retry_count += 1
+        retry_mask, retry_score, retry_quality, retry_logit = _run_character_sam(
             sam,
             retry_embedding,
             retry_points,
@@ -2431,11 +2911,17 @@ def _segment_character(
             work.crop_h = retry_h
             work.embedding = retry_embedding
             work.mask = retry_mask
+            work.logit = retry_logit
             work.score = retry_score
             work.quality = retry_quality
             work.positives = character.positive or retry_positives
             print(f"人物 {index + 1} {reason}後品質較佳", flush=True)
-        if work.quality.passed:
+        missing_parts = [
+            part.point
+            for part in character.parts
+            if _mask_point_hits(work.mask, [part.point]) == 0
+        ]
+        if work.quality.passed and not missing_parts:
             break
     if not work.quality.passed:
         print(
@@ -2453,12 +2939,21 @@ def _detect_with_qwen(
     cfg: PipelineConfig,
     foreground: np.ndarray | None = None,
     metrics: ScaleMetrics | None = None,
+    debug_root: Path | None = None,
 ) -> tuple[list[CharacterMask], list[tuple[float, float, float, float]]]:
     raw, characters, excludes = locator.locate(image)
     locator.unload()
     if not characters:
         raise SystemExit(f"Qwen 沒有找到人物。原始回覆：\n{raw}")
-    print(f"Qwen 找到 {len(characters)} 人，排除區 {len(excludes)} 處", flush=True)
+    part_count = sum(len(character.parts) for character in characters)
+    occlusion_count = sum(len(character.occludes_ids) for character in characters)
+    print(
+        f"Qwen 找到 {len(characters)} 人，排除區 {len(excludes)} 處，"
+        f"可見部位 {part_count}，遮擋關係 {occlusion_count}",
+        flush=True,
+    )
+    if debug_root is not None:
+        _write_qwen_points(debug_root, image, characters, excludes)
     kernel = 3 if metrics is None else metrics.small_kernel
     solid_fg = _solid_foreground(foreground, kernel)
     works: list[_CharacterSeg] = []
@@ -2473,6 +2968,21 @@ def _detect_with_qwen(
             print(f"略過過小的 Qwen 框 {index + 1}", flush=True)
             continue
         works.append(work)
+
+    if debug_root is not None:
+        _write_debug_masks(
+            debug_root,
+            "02_sam_raw_masks",
+            [
+                CharacterMask(
+                    score=work.score,
+                    prob=(work.initial_mask if work.initial_mask is not None else work.mask).astype(np.float32),
+                    box=work.character.box,
+                    seeds=list(work.positives),
+                )
+                for work in works
+            ],
+        )
 
     if cfg.enable_mask_retry and len(works) >= 2:
         for _round in range(2):
@@ -2496,8 +3006,8 @@ def _detect_with_qwen(
                 for other in works:
                     if other.index == current.index:
                         continue
-                    exclusive = other.mask & ~current.mask
-                    extra.extend(_mask_anchor_points(exclusive, 2))
+                    contested = current.mask & other.mask
+                    extra.extend(_mask_anchor_points(contested, 3))
                 retry = _segment_character(
                     rgb,
                     sam,
@@ -2523,8 +3033,10 @@ def _detect_with_qwen(
                     other_masks,
                 )
                 retry.quality = retry_quality
+                current.retry_count += retry.retry_count + 1
                 if _better_quality(retry.quality, current.quality):
                     current.mask = retry.mask
+                    current.logit = retry.logit
                     current.score = retry.score
                     current.quality = retry.quality
                     current.crop_box = retry.crop_box
@@ -2537,12 +3049,19 @@ def _detect_with_qwen(
     detected = [
         CharacterMask(
             score=work.score,
-            prob=work.mask.astype(np.float32),
+            prob=_logit_to_prob(work.logit),
             box=work.character.box,
             seeds=list(work.character.positive or work.positives),
+            logit=work.logit,
+            retry_count=work.retry_count,
+            quality_reasons=work.quality.reasons,
+            character_id=work.character.character_id,
+            occludes_ids=work.character.occludes_ids,
         )
         for work in works
     ]
+    if debug_root is not None:
+        _write_debug_masks(debug_root, "04_retry_masks", detected)
     if not detected:
         raise SystemExit(f"SAM 沒有從 Qwen 框切出人物。原始回覆：\n{raw}")
     return detected, excludes
@@ -2575,11 +3094,12 @@ def _prepare_characters(
     metrics: ScaleMetrics,
     crop_refine: bool = False,
     allow_overlap_split: bool = True,
+    apply_refine: bool = True,
 ) -> list[CharacterMask]:
     if not allow_overlap_split:
         # Mode B 的人數以 Qwen 為準。遮擋人物的可見面積可能低於整圖門檻，不能在這裡丟掉。
         sources = [
-            (char.score, char.prob >= 0.5, char.prob, char.seeds, char.box)
+            (char.score, char.prob >= 0.5, char.prob, char.seeds, char.box, char.logit, char.retry_count, char.quality_reasons)
             for char in detected
             if np.any(char.prob >= 0.5)
         ]
@@ -2587,42 +3107,89 @@ def _prepare_characters(
         substantial = [char for char in detected if float((char.prob >= 0.5).mean()) >= cfg.min_instance_area_ratio]
         if len(substantial) >= 2:
             sources = [
-                (char.score, char.prob >= 0.5, char.prob, char.seeds, char.box) for char in substantial
+                (char.score, char.prob >= 0.5, char.prob, char.seeds, char.box, char.logit, char.retry_count, char.quality_reasons) for char in substantial
             ]
         elif substantial and cfg.enable_overlap_split:
             regions = _split_overlapping(substantial[0].prob, rgb, cfg, metrics)
             sources = [
-                (substantial[0].score, region, substantial[0].prob, substantial[0].seeds, substantial[0].box)
+                (substantial[0].score, region, substantial[0].prob, substantial[0].seeds, substantial[0].box, None, substantial[0].retry_count, substantial[0].quality_reasons)
                 for region in regions
             ]
         elif substantial:
             sources = [
-                (char.score, char.prob >= 0.5, char.prob, char.seeds, char.box) for char in substantial
+                (char.score, char.prob >= 0.5, char.prob, char.seeds, char.box, char.logit, char.retry_count, char.quality_reasons) for char in substantial
             ]
         else:
             return []
     if not sources:
         return []
 
+    filled_masks = [
+        _fill_holes(region.astype(bool), metrics.hole_fill_max_area) for _score, region, _guide, _seeds, _box, _logit, _retries, _reasons in sources
+    ]
+    if not apply_refine:
+        prepared: list[CharacterMask] = []
+        for (score, _region, guide, seeds, box, logit, retries, reasons), filled in zip(sources, filled_masks, strict=True):
+            prob = guide.astype(np.float32)
+            if logit is not None:
+                prob = np.where(filled, np.maximum(prob, _logit_to_prob(logit)), 0.0)
+            else:
+                prob = np.where(filled, np.maximum(prob, filled.astype(np.float32)), 0.0)
+            prepared.append(
+                CharacterMask(
+                    score=score,
+                    prob=prob.astype(np.float32),
+                    box=box,
+                    seeds=list(seeds),
+                    logit=None if logit is None else np.where(filled, logit, -32.0).astype(np.float32),
+                    retry_count=retries,
+                    quality_reasons=reasons,
+                )
+            )
+        return prepared
+
+    band = cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE,
+        (metrics.uncertain_kernel, metrics.uncertain_kernel),
+    )
     refined: list[CharacterMask] = []
-    for index, (score, region, guide, seeds, box) in enumerate(sources, start=1):
+    for index, ((score, _region, guide, seeds, box, logit, retries, reasons), filled) in enumerate(
+        zip(sources, filled_masks, strict=True),
+        start=1,
+    ):
         print(f"精修 {index}/{len(sources)}", flush=True)
-        filled = _fill_holes(region.astype(bool), metrics.hole_fill_max_area)
         if crop_refine:
             prob = _refine_on_crop(segmenter, image, filled, cfg)
         else:
             coarse = Image.fromarray(filled.astype(np.uint8) * 255)
             prob = segmenter.refine(image, coarse)
-        allow = cv2.dilate(filled.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
-        prob = np.where(allow, np.maximum(prob, filled.astype(np.float32)), 0.0)
+        own_conf = guide.astype(np.float32)
+        if logit is not None:
+            own_conf = np.maximum(own_conf, _logit_to_prob(logit))
+        core = filled & (own_conf >= cfg.refine_core_threshold) & _seed_component(filled, list(seeds))
+        uncertain = cv2.dilate(filled.astype(np.uint8), band) > 0
+        exclude = np.zeros(filled.shape, dtype=bool)
+        for other_index, other_filled in enumerate(filled_masks):
+            if other_index == index - 1:
+                continue
+            other_core = other_filled & ~filled
+            core &= ~other_filled
+            exclude |= other_core
+        uncertain &= ~core
+        allow = (core | uncertain) & ~exclude
+        merged = np.where(core, np.maximum(prob, own_conf), prob)
+        merged = np.where(allow, merged, 0.0)
         front = int(guide[filled].mean() * 1000) if int(filled.sum()) else 0
         refined.append(
             CharacterMask(
                 score=score,
-                prob=prob.astype(np.float32),
+                prob=merged.astype(np.float32),
                 box=box,
                 front_score=front,
                 seeds=list(seeds),
+                logit=None if logit is None else np.where(merged > 0, logit, -32.0).astype(np.float32),
+                retry_count=retries,
+                quality_reasons=reasons,
             )
         )
     return refined
@@ -2813,7 +3380,7 @@ def _reassign_hands(
         point = _deepest_point(component)
         if point is None:
             continue
-        masks, scores = sam.masks(embedding, [point], [1], width, height)
+        masks, scores = _sam_binary_masks(sam, embedding, [point], [1], width, height)
         best = int(np.argmax(scores))
         hand = masks[best] & union & solid
         area = int(hand.sum())
@@ -2829,7 +3396,8 @@ def _reassign_hands(
         pair_scores = []
         for person, anchor in enumerate(anchors):
             negatives = [anchors[other] for other in range(len(anchors)) if other != person]
-            _pair_masks, pair = sam.masks(
+            _pair_masks, pair = _sam_binary_masks(
+                sam,
                 embedding,
                 [point, anchor, *negatives],
                 [1, 1, *([0] * len(negatives))],
@@ -2891,7 +3459,7 @@ def _reassign_limbs(
         claims: list[np.ndarray] = []
         for index, point in enumerate(anchors):
             others = [anchors[other] for other in range(len(anchors)) if other != index]
-            masks, scores = sam.masks(embedding, [point, *others], [1, *([0] * len(others))], metrics.width, metrics.height)
+            masks, scores = _sam_binary_masks(sam, embedding, [point, *others], [1, *([0] * len(others))], metrics.width, metrics.height)
             prompt = lab[point[1], point[0]]
             distance = np.sqrt(((lab - prompt) ** 2).sum(axis=2))
             best_gain = -1.0
@@ -2949,16 +3517,31 @@ def _reassign_limbs(
 def _apply_exclude_boxes(
     foreground: np.ndarray,
     excludes: list[tuple[float, float, float, float]],
+    protect_points: list[tuple[float, float]] | None = None,
+    protect_radius: int = 0,
 ) -> np.ndarray:
     """將 Qwen 標記的排除框（對話框／音效字等）從前景遮罩扣除。"""
     if not excludes:
         return foreground
     cleaned = foreground.copy()
     height, width = cleaned.shape
+    protect = np.zeros((height, width), dtype=np.uint8)
+    if protect_points and protect_radius > 0:
+        for px, py in protect_points:
+            cv2.circle(
+                protect,
+                (int(round(px)), int(round(py))),
+                protect_radius,
+                1,
+                thickness=-1,
+            )
     for x1, y1, x2, y2 in excludes:
         ix1, iy1 = max(0, int(round(x1))), max(0, int(round(y1)))
         ix2, iy2 = min(width, int(round(x2))), min(height, int(round(y2)))
-        cleaned[iy1:iy2, ix1:ix2] = 0
+        region = cleaned[iy1:iy2, ix1:ix2]
+        keep = protect[iy1:iy2, ix1:ix2] > 0
+        region[~keep] = 0
+        cleaned[iy1:iy2, ix1:ix2] = region
     return cleaned
 
 
@@ -2984,14 +3567,25 @@ def split_image(job: SplitJob) -> tuple[Path, Path | None, list[CharacterMask]]:
         locator = _QwenLocator(cfg)
         sam = _Sam2()
         try:
+            debug_root = None
+            if cfg.debug_dir is not None:
+                debug_root = Path(cfg.debug_dir) / job.input_path.stem
+                debug_root.mkdir(parents=True, exist_ok=True)
             detected, excludes = _detect_with_qwen(
-                image, rgb, locator, sam, cfg, foreground, metrics
+                image, rgb, locator, sam, cfg, foreground, metrics, debug_root
             )
         finally:
             locator.unload()
-        foreground = _apply_exclude_boxes(foreground, excludes)
+        protect_points = [point for char in detected for point in char.seeds]
+        protect_radius = max(1, int(round(metrics.diag * cfg.exclude_protect_diag_ratio)))
+        foreground = _apply_exclude_boxes(
+            foreground,
+            excludes,
+            protect_points,
+            protect_radius,
+        )
         print(f"粗分割 {len(detected)} 人", flush=True)
-        refined = _prepare_characters(
+        filled = _prepare_characters(
             image,
             rgb,
             detected,
@@ -3000,7 +3594,30 @@ def split_image(job: SplitJob) -> tuple[Path, Path | None, list[CharacterMask]]:
             metrics,
             crop_refine=True,
             allow_overlap_split=False,
+            apply_refine=False,
         )
+        _inherit_semantics(filled, detected)
+        print("依模型信心分配重疊像素", flush=True)
+        owned = _assign_exclusive(filled, cfg)
+        if cfg.debug_dir is not None:
+            debug_root = Path(cfg.debug_dir) / job.input_path.stem
+            _write_conflict_map(debug_root, filled)
+        refined = _prepare_characters(
+            image,
+            rgb,
+            owned,
+            segmenter,
+            cfg,
+            metrics,
+            crop_refine=True,
+            allow_overlap_split=False,
+            apply_refine=True,
+        )
+        _inherit_semantics(refined, owned)
+        refined = _assign_exclusive(refined, cfg)
+        if cfg.debug_dir is not None:
+            debug_root = Path(cfg.debug_dir) / job.input_path.stem
+            _write_debug_masks(debug_root, "05_refined_masks", refined)
     else:
         print("偵測人物", flush=True)
         floor = min(cfg.score_threshold, cfg.low_score_floor)
@@ -3018,7 +3635,13 @@ def split_image(job: SplitJob) -> tuple[Path, Path | None, list[CharacterMask]]:
         metrics,
         allow_new_instances=(job.mode != "b"),
     )
-    ordered = _assign_exclusive(refined, cfg)
+    if job.mode == "b":
+        ordered = refined
+        for index, char in enumerate(ordered, start=1):
+            if not char.name:
+                char.name = f"人物{index}"
+    else:
+        ordered = _assign_exclusive(refined, cfg)
 
     if job.mode != "b" and (cfg.enable_limb_fix or cfg.enable_hand_fix):
         print("補正遮擋的肢體／手部", flush=True)
@@ -3031,6 +3654,11 @@ def split_image(job: SplitJob) -> tuple[Path, Path | None, list[CharacterMask]]:
     if recovered:
         _refresh_boxes(ordered, cfg.refine_threshold)
     print(f"補回未分配前景 {recovered} 像素", flush=True)
+    if cfg.debug_dir is not None:
+        debug_root = Path(cfg.debug_dir) / job.input_path.stem
+        debug_root.mkdir(parents=True, exist_ok=True)
+        _write_debug_masks(debug_root, "06_final_masks", ordered)
+        _write_debug_report(debug_root, ordered, foreground)
 
     if original is not None:
         background, characters = _preserve_layers(original, ordered)
@@ -3102,6 +3730,106 @@ def _log_layer_quality(
     print(f"背景未遮區與原圖平均差 {outside_error:.2f}")
 
 
+def _mask_preview(mask: np.ndarray) -> Image.Image:
+    array = mask.astype(np.float32)
+    if array.max() <= 1.0:
+        array = array * 255.0
+    return Image.fromarray(np.clip(array, 0, 255).astype(np.uint8))
+
+
+def _write_qwen_points(
+    debug_root: Path,
+    image: Image.Image,
+    characters: list[QwenCharacter],
+    excludes: list[tuple[float, float, float, float]],
+) -> None:
+    canvas = np.asarray(image.convert("RGB")).copy()
+    for character in characters:
+        x1, y1, x2, y2 = (int(round(value)) for value in character.box)
+        cv2.rectangle(canvas, (x1, y1), (x2, y2), (0, 180, 255), 2)
+        for part in character.parts:
+            px, py = part.point
+            cv2.circle(canvas, (int(round(px)), int(round(py))), 5, (0, 255, 180), 1)
+        for px, py in character.positive:
+            cv2.circle(canvas, (int(round(px)), int(round(py))), 4, (0, 220, 0), -1)
+        for px, py in character.negative:
+            cv2.circle(canvas, (int(round(px)), int(round(py))), 4, (220, 0, 0), -1)
+    for x1, y1, x2, y2 in excludes:
+        cv2.rectangle(
+            canvas,
+            (int(round(x1)), int(round(y1))),
+            (int(round(x2)), int(round(y2))),
+            (255, 210, 0),
+            2,
+        )
+    debug_root.mkdir(parents=True, exist_ok=True)
+    Image.fromarray(canvas).save(debug_root / "01_qwen_points.png")
+
+
+def _write_conflict_map(debug_root: Path, chars: list[CharacterMask]) -> None:
+    if not chars:
+        return
+    claimed = np.zeros(chars[0].prob.shape, dtype=np.int32)
+    for char in chars:
+        claimed += (char.prob >= 0.5).astype(np.int32)
+    preview = np.zeros((*claimed.shape, 3), dtype=np.uint8)
+    preview[claimed == 1] = (180, 180, 180)
+    preview[claimed >= 2] = (220, 40, 40)
+    debug_root.mkdir(parents=True, exist_ok=True)
+    Image.fromarray(preview).save(debug_root / "03_conflict_map.png")
+
+
+def _write_debug_masks(
+    debug_root: Path,
+    stage: str,
+    chars: list[CharacterMask],
+) -> None:
+    folder = debug_root / stage
+    folder.mkdir(parents=True, exist_ok=True)
+    for index, char in enumerate(chars, start=1):
+        name = char.name or f"人物{index}"
+        _mask_preview(char.prob).save(folder / f"{name}.png")
+        if char.logit is not None:
+            logit = char.logit
+            scaled = (logit - float(logit.min())) / max(float(logit.max() - logit.min()), 1e-6)
+            _mask_preview(scaled).save(folder / f"{name}_logit.png")
+
+
+def _write_debug_report(
+    debug_root: Path,
+    chars: list[CharacterMask],
+    foreground: np.ndarray,
+) -> None:
+    claimed = np.zeros(foreground.shape, dtype=np.int32)
+    overlap = np.zeros(foreground.shape, dtype=np.int32)
+    for char in chars:
+        owned = char.prob > 0
+        overlap += owned.astype(np.int32)
+        claimed[owned] += 1
+    visible = foreground > 128
+    visible_count = int(np.count_nonzero(visible))
+    overlap_pixels = int(np.count_nonzero(overlap >= 2))
+    report = {
+        "people": len(chars),
+        "unassigned_foreground": int(np.count_nonzero(visible & (claimed == 0))),
+        "overlap_pixels": overlap_pixels,
+        "overlap_ratio": (overlap_pixels / visible_count) if visible_count else 0.0,
+        "retry_count": int(sum(char.retry_count for char in chars)),
+        "names": [char.name for char in chars],
+        "quality_reasons": [list(char.quality_reasons) for char in chars],
+        "occludes": [list(char.occludes_ids) for char in chars],
+    }
+    (debug_root / "quality_report.json").write_text(
+        json.dumps(report, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    ownership = np.zeros((*foreground.shape, 3), dtype=np.uint8)
+    palette = [(220, 60, 60), (60, 120, 220), (60, 180, 90), (220, 180, 40), (180, 80, 200)]
+    for index, char in enumerate(chars):
+        ownership[char.prob > 0] = palette[index % len(palette)]
+    Image.fromarray(ownership).save(debug_root / "06_final_ownership.png")
+
+
 def _load_config(args: argparse.Namespace) -> PipelineConfig:
     data: dict[str, Any] = {}
     if args.profile is not None:
@@ -3125,6 +3853,8 @@ def _load_config(args: argparse.Namespace) -> PipelineConfig:
         data["preserve_original"] = True
     if args.no_mask_retry:
         data["enable_mask_retry"] = False
+    if getattr(args, "debug_dir", None) is not None:
+        data["debug_dir"] = args.debug_dir
     return PipelineConfig(**data)
 
 
@@ -3154,6 +3884,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--no-mask-retry",
         action="store_true",
         help="停用 Mode B 遮罩品質驗證後的重新分割",
+    )
+    parser.add_argument(
+        "--debug-dir",
+        type=Path,
+        default=None,
+        help="寫出各階段遮罩與 quality_report.json；預設關閉",
     )
     parser.add_argument(
         "--mode",

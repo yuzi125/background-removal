@@ -6,9 +6,8 @@ from PIL import Image
 from split_layers_ab_v2 import (
     CharacterMask,
     PipelineConfig,
-    QwenCharacter,
+    _assign_exclusive,
     _cutout,
-    _identity_support_points,
     _inpaint_background,
     _preserve_layers,
     _recover_unassigned_foreground,
@@ -20,10 +19,11 @@ def character(
     shape: tuple[int, int],
     box: tuple[int, int, int, int],
     seeds: list[tuple[float, float]] | None = None,
+    value: float = 1.0,
 ) -> CharacterMask:
     x1, y1, x2, y2 = box
     prob = np.zeros(shape, dtype=np.float32)
-    prob[y1:y2 + 1, x1:x2 + 1] = 1.0
+    prob[y1:y2 + 1, x1:x2 + 1] = value
     return CharacterMask(score=1.0, prob=prob, box=box, seeds=seeds or [])
 
 
@@ -34,7 +34,6 @@ class ForegroundRecoveryTests(unittest.TestCase):
         fg[8:40, 8:34] = 255
         char.prob[15:30, 15:26] = 0
         fg[20:24, 34:50] = 255
-        # A true background opening and isolated foreground false positive.
         fg[34, 20] = 0
         char.prob[34, 20] = 0
         fg[8:13, 35:39] = 255
@@ -48,7 +47,7 @@ class ForegroundRecoveryTests(unittest.TestCase):
         self.assertEqual(char.prob[34, 20], 0)
         self.assertEqual(char.prob[10, 36], 0)
 
-    def test_shared_missing_strip_is_assigned_by_nearest_body(self) -> None:
+    def test_shared_missing_strip_stays_unassigned_for_two_people(self) -> None:
         left = character((40, 52), (5, 5, 20, 35))
         right = character((40, 52), (25, 5, 45, 35))
         fg = np.zeros(left.prob.shape, dtype=np.uint8)
@@ -56,10 +55,9 @@ class ForegroundRecoveryTests(unittest.TestCase):
         recovered = _recover_unassigned_foreground(
             [left, right], fg, PipelineConfig(),
         )
-        self.assertEqual(recovered, 80)
-        self.assertTrue(np.all(left.prob[10:30, 21:23] == 1))
-        self.assertTrue(np.all(right.prob[10:30, 23:25] == 1))
-        self.assertFalse(np.any((left.prob > 0) & (right.prob > 0)))
+        self.assertEqual(recovered, 0)
+        self.assertFalse(np.any(left.prob[10:30, 21:25] > 0))
+        self.assertFalse(np.any(right.prob[10:30, 21:25] > 0))
 
     def test_disconnected_part_requires_a_semantic_seed(self) -> None:
         char = character((48, 64), (5, 5, 33, 39), [(44, 13)])
@@ -112,36 +110,67 @@ class CompositeTests(unittest.TestCase):
         np.testing.assert_array_equal(np.asarray(background), pixels)
 
 
-class CrowdedPromptTests(unittest.TestCase):
-    def test_discards_body_points_near_other_identity_in_overlap(self) -> None:
-        target = QwenCharacter(
-            (0, 0, 30, 30), positive=[(5, 5), (20, 15), (10, 25)],
-        )
-        neighbor = QwenCharacter((15, 0, 35, 30), positive=[(21, 12)])
-        self.assertEqual(
-            _identity_support_points(target, [neighbor]), [(5, 5), (10, 25)],
-        )
-        self.assertEqual(_identity_support_points(target, []), target.positive)
+class OwnershipTests(unittest.TestCase):
+    def test_higher_confidence_keeps_pixel_and_own_score(self) -> None:
+        shape = (16, 16)
+        left = character(shape, (1, 1, 10, 14), seeds=[(3.0, 8.0)], value=0.95)
+        right = character(shape, (6, 1, 14, 14), seeds=[(12.0, 8.0)], value=0.31)
+        left.prob[8, 9] = 0.95
+        right.prob[8, 9] = 0.31
+        kept = _assign_exclusive([left, right], PipelineConfig())
+        owners = [char for char in kept if char.prob[8, 9] > 0]
+        self.assertEqual(len(owners), 1)
+        self.assertAlmostEqual(float(owners[0].prob[8, 9]), 0.95, places=5)
 
-    def test_clean_mask_beats_merged_mask_with_more_body_points(self) -> None:
-        clean = np.zeros((20, 20), dtype=bool)
-        clean[:, :8] = True
-        merged = np.ones_like(clean)
-        box = (0, 0, 20, 20)
-        candidates = [merged, clean]
-        scores = np.array([0.9, 0.6])
-        own, foreign = [(5, 5), (15, 12)], [(14, 8)]
-
-        chosen, _ = _select_sam_mask(
-            candidates, scores, box, 20, 20, own, foreign, box,
-            foreign_identities=foreign, min_box_cover=0.25,
+    def test_passed_mask_beats_failed_larger_mask(self) -> None:
+        clean = np.zeros((20, 20), dtype=np.float32)
+        clean[:, :8] = 4.0
+        merged = np.full((20, 20), 4.0, dtype=np.float32)
+        box = (0.0, 0.0, 20.0, 20.0)
+        chosen, _score, quality, _logit = _select_sam_mask(
+            [merged, clean],
+            np.array([0.9, 0.6], dtype=np.float32),
+            (0, 0, 20, 20),
+            20,
+            20,
+            [(5.0, 5.0), (6.0, 12.0)],
+            [(14.0, 8.0)],
+            box,
+            PipelineConfig(),
         )
-        np.testing.assert_array_equal(chosen, clean)
+        self.assertTrue(quality.passed)
+        self.assertFalse(bool(chosen[8, 14]))
+        self.assertTrue(bool(chosen[5, 5]))
 
-        chosen, _ = _select_sam_mask(
-            candidates, scores, box, 20, 20, own, [], box,
-        )
-        np.testing.assert_array_equal(chosen, merged)
+    def test_close_confidence_prefers_occluder(self) -> None:
+        shape = (16, 16)
+        left = character(shape, (1, 1, 10, 14), seeds=[(3.0, 8.0)], value=0.52)
+        right = character(shape, (6, 1, 14, 14), seeds=[(9.0, 8.0)], value=0.50)
+        left.character_id = "character_1"
+        right.character_id = "character_2"
+        left.occludes_ids = ("character_2",)
+        left.prob[8, 9] = 0.52
+        right.prob[8, 9] = 0.50
+        kept = _assign_exclusive([left, right], PipelineConfig())
+        owners = [char for char in kept if char.prob[8, 9] > 0]
+        self.assertEqual(len(owners), 1)
+        self.assertEqual(owners[0].character_id, "character_1")
+        self.assertAlmostEqual(float(owners[0].prob[8, 9]), 0.52, places=5)
+
+    def test_high_confidence_beats_occlusion(self) -> None:
+        shape = (16, 16)
+        left = character(shape, (1, 1, 10, 14), seeds=[(3.0, 8.0)], value=0.31)
+        right = character(shape, (6, 1, 14, 14), seeds=[(12.0, 8.0)], value=0.95)
+        left.character_id = "character_1"
+        right.character_id = "character_2"
+        left.occludes_ids = ("character_2",)
+        left.prob[8, 9] = 0.31
+        right.prob[8, 9] = 0.95
+        kept = _assign_exclusive([left, right], PipelineConfig())
+        owners = [char for char in kept if char.prob[8, 9] > 0]
+        self.assertEqual(len(owners), 1)
+        self.assertEqual(owners[0].character_id, "character_2")
+        self.assertAlmostEqual(float(owners[0].prob[8, 9]), 0.95, places=5)
 
 
 if __name__ == "__main__":

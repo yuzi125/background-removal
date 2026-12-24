@@ -6,7 +6,7 @@
 
 | 檔案 | 角色 |
 |------|------|
-| `split_layers_ab_v2.py` | 泛用化 A/B。Mode B：Qwen 框／點／排除 → SAM 2 → ISNet；不走色塊切分。Mode A 保留舊分割。 |
+| `split_layers_ab_v2.py` | 泛用化 A/B。Mode B：Qwen 框／可見部位／遮擋／點／排除 → SAM 2 → ISNet；不走色塊切分。Mode A 保留舊分割。 |
 | `split_layers.py` | 基線拆層。絕對像素常數、預設 `_drop_corner_marks`。只做對照，除非使用者指定改它。 |
 | `remove_bg.py` | 整圖去背。提供 `defringe`、`harden_alpha`、`iter_inputs`、`get_session`。 |
 | `docs/本地人物去背任務.md` | 切緣任務與舊 A/B 表（文件仍寫 `split_layers.py`；實作主線以 v2 為準）。 |
@@ -60,13 +60,14 @@ Mode A：
 
 Mode B：
 
-1. `_QwenLocator` 取 `characters`（`bbox_2d` + `points.positive/negative`）與 `exclude`
-2. 每人裁切後，SAM 2 吃語意正負點；缺正點才用 `_sample_positive_points`
-3. `_evaluate_mask_quality`；未通過且 `enable_mask_retry` 時改提示或擴大裁切重切
+1. `_QwenLocator` 取 `characters`（`bbox_2d`、`visible_parts`、`occlusion_relations`、`points.positive/negative`）與 `exclude`；舊 JSON 仍相容
+2. 每人裁切後，SAM 2 吃語意正負點與可見部位點；缺正點才用 `_sample_positive_points`
+3. `_evaluate_mask_quality`；缺部位、未通過且 `enable_mask_retry` 時改提示或擴大裁切重切
 4. `_apply_exclude_boxes` 扣除排除框；人物遮罩也會扣排除區
-5. `_prepare_characters(..., allow_overlap_split=False)`，接著 ISNet crop refine
-6. `_absorb_residual(..., allow_new_instances=False)` → `_assign_exclusive` → cutout／inpaint  
-   Mode B 不跑 `_reassign_limbs`。Qwen 用完 `unload`。
+5. `_assign_exclusive` 先依校準信心，信心接近再依遮擋與語意正點分配重疊像素，分數不跨人物轉移
+6. `_prepare_characters(..., allow_overlap_split=False)`，ISNet 只修不確定區
+7. `_absorb_residual(..., allow_new_instances=False)` → 未決前景不強制分配 → cutout／inpaint  
+   Mode B 不跑 `_reassign_limbs`。Qwen 用完 `unload`。`--debug-dir` 可寫出階段遮罩。
 
 工作解析度：Mode A 色塊切分用 `work_max_side`（預設 768）縮小。模型固定輸入尺寸（seg 640、refine 1024、SAM 1024）屬於權重規格，可以保留；後處理門檻不行改回絕對像素。
 
@@ -76,7 +77,7 @@ Mode B：
 - 面積：`min_instance_area_ratio`、`*_area_ratio`
 - 距離：`*_diag_ratio`、`min_seed_distance_width_ratio`
 - 開關：`enable_overlap_split`、`enable_limb_fix`、`enable_hand_fix`、`enable_legacy_patches`
-- Qwen：`qwen_min_pixels`、`qwen_max_pixels`、`qwen_max_new_tokens`、`crop_pad_ratio`、`qwen_sample_points`、`qwen_max_prompt_points`
+- Qwen：`qwen_min_pixels`、`qwen_max_pixels`、`qwen_max_new_tokens`、`crop_pad_ratio`、`qwen_sample_points`、`qwen_max_prompt_points`、`qwen_max_visible_parts`
 - Mode B 品質：`enable_mask_retry`、`mask_min_own_cover`、`mask_max_foreign_hits`、`mask_min_fg_cover`、`mask_max_exclude_leak`、`mask_max_conflict_ratio`、`crop_retry_pad_ratio`
 
 新參數沿用 ratio／開關，不要新增只對 2500px 圖成立的常數。若必須有下限（例如 kernel 至少 3），用 `max(下限, 比例換算)`，下限保持盡量小。
