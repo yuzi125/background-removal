@@ -16,6 +16,8 @@ dependencies = [
     "pydantic>=2",
     "qwen-vl-utils>=0.0.14",
     "rembg>=2.0.57",
+    "scikit-image>=0.24",
+    "scipy>=1.10",
     "torch>=2.5",
     "transformers>=4.57",
 ]

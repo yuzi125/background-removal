@@ -3,7 +3,7 @@ import unittest
 import numpy as np
 from PIL import Image
 
-from split_layers_ab_v2 import (
+from split_layers_ab_v2_ownership import (
     CharacterMask,
     PipelineConfig,
     _assign_exclusive,

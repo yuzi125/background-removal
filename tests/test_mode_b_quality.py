@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-import split_layers_ab_v2 as split
+import split_layers_ab_v2_ownership as split
 
 
 def _cfg(**overrides: object) -> split.PipelineConfig:
@@ -24,7 +24,8 @@ class MaskQualityTests(unittest.TestCase):
             mask,
             positives=[(16.0, 16.0)],
             foreign=[(20.0, 20.0)],
-            box=(8.0, 8.0, 32.0, 32.0),
+            # 遮罩越出人物框、吃到框外的排除物；框內重疊不可直接挖除。
+            box=(8.0, 8.0, 23.0, 32.0),
             cfg=cfg,
             excludes=[(24.0, 8.0, 36.0, 20.0)],
         )

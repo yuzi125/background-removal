@@ -10,7 +10,7 @@ import numpy as np
 from PIL import Image
 from psd_tools import PSDImage
 
-import split_layers_ab_v2 as split
+import split_layers_ab_v2_ownership as split
 
 
 def _source() -> np.ndarray:
@@ -69,7 +69,7 @@ class PreserveOriginalTests(unittest.TestCase):
             self.assertTrue(split._load_config(args).preserve_original)
 
     def test_exports_in_both_modes_without_loading_models(self) -> None:
-        for mode, suffix in (("a", "_preserve"), ("b", "_b_preserve")):
+        for mode, suffix in (("a", "_preserve"), ("b", "_b_ownership_preserve")):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
                 source_path = root / "data" / "nested" / "synthetic.png"
@@ -82,6 +82,9 @@ class PreserveOriginalTests(unittest.TestCase):
                     Image.fromarray(source).save(source_path)
 
                 chars = _characters()
+                if mode == "b":
+                    # 模擬兩個通過 SAM 0.5 門檻的候選；重疊區有明確勝者。
+                    chars[0].prob[chars[0].prob > 0] = 0.6
                 foreground = (np.maximum.reduce([char.prob for char in chars]) > 0)
                 log = io.StringIO()
                 with (
