@@ -41,6 +41,7 @@ python split_layers_ab_v2.py --no-overlap-split
 python split_layers_ab_v2.py --enable-limb-fix
 python split_layers_ab_v2.py --enable-hand-fix
 python split_layers_ab_v2.py --enable-legacy-patches
+python split_layers_ab_v2.py --mode b --no-mask-retry
 ```
 
 批次不要加 `-o`。不要在預設指令裡寫死任何檔名。
@@ -61,9 +62,10 @@ Mode B：
 
 1. `_QwenLocator` 取 `characters`（`bbox_2d` + `points.positive/negative`）與 `exclude`
 2. 每人裁切後，SAM 2 吃語意正負點；缺正點才用 `_sample_positive_points`
-3. `_apply_exclude_boxes` 扣除排除框
-4. `_prepare_characters(..., allow_overlap_split=False)`，接著 ISNet crop refine
-5. `_absorb_residual` → `_assign_exclusive` → cutout／inpaint  
+3. `_evaluate_mask_quality`；未通過且 `enable_mask_retry` 時改提示或擴大裁切重切
+4. `_apply_exclude_boxes` 扣除排除框；人物遮罩也會扣排除區
+5. `_prepare_characters(..., allow_overlap_split=False)`，接著 ISNet crop refine
+6. `_absorb_residual(..., allow_new_instances=False)` → `_assign_exclusive` → cutout／inpaint  
    Mode B 不跑 `_reassign_limbs`。Qwen 用完 `unload`。
 
 工作解析度：Mode A 色塊切分用 `work_max_side`（預設 768）縮小。模型固定輸入尺寸（seg 640、refine 1024、SAM 1024）屬於權重規格，可以保留；後處理門檻不行改回絕對像素。
@@ -75,6 +77,7 @@ Mode B：
 - 距離：`*_diag_ratio`、`min_seed_distance_width_ratio`
 - 開關：`enable_overlap_split`、`enable_limb_fix`、`enable_hand_fix`、`enable_legacy_patches`
 - Qwen：`qwen_min_pixels`、`qwen_max_pixels`、`qwen_max_new_tokens`、`crop_pad_ratio`、`qwen_sample_points`、`qwen_max_prompt_points`
+- Mode B 品質：`enable_mask_retry`、`mask_min_own_cover`、`mask_max_foreign_hits`、`mask_min_fg_cover`、`mask_max_exclude_leak`、`mask_max_conflict_ratio`、`crop_retry_pad_ratio`
 
 新參數沿用 ratio／開關，不要新增只對 2500px 圖成立的常數。若必須有下限（例如 kernel 至少 3），用 `max(下限, 比例換算)`，下限保持盡量小。
 

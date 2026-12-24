@@ -89,7 +89,7 @@ Task Progress:
 
 ### 2. Mode B（主力，語意定位）
 
-原圖 → Qwen 出人物框、正負點、排除框 → SAM 2 → ISNet 精修 → 互斥／填洞／去溢色／補背景。
+原圖 → Qwen 出人物框、正負點、排除框 → SAM 2 → 遮罩品質驗證，未通過就改提示或裁切重切 → ISNet 精修 → 互斥／填洞／去溢色／補背景。
 
 ```powershell
 python split_layers_ab_v2.py --mode b
@@ -102,6 +102,8 @@ python split_layers_ab_v2.py --mode b
 - Qwen prompt 維持通用：所有動漫／插畫人物、非人物前景干擾、身體正點。不要改成只描述某一張測圖。
 - 正點必須落在自己的框內（允許 `crop_pad_ratio` 外擴）。其他人的正點與排除框中心當負點。
 - 這份 SAM 2 ONNX decoder 只吃點，不吃 box。
+- SAM 後用 `_evaluate_mask_quality` 檢查正點、他人正點、框覆蓋、前景引導、排除區與人物重疊。失敗時依序正點重試、排除負點、擴大裁切、衝突負點重切。不要退回色塊切分。
+- Mode B 的 `_absorb_residual` 不得新增人數。可用 `--no-mask-retry` 關閉重切，方便 A/B。
 
 ### 3. Mode A（後備，快速）
 
