@@ -96,7 +96,8 @@ QWEN_PROMPT = (
     "Do not guess hidden or occluded limbs. "
     "Give one point on each visible part, and put the head first if it is visible. "
     "Also give negative points on other characters or excluded objects that overlap this character. "
-    "If characters overlap, record who is in front of whom. "
+    "If characters overlap, identify each visible crossing limb with a point belonging to its actual owner. "
+    "Do not infer a global front/back order; omit uncertain relations. "
     "Return ONLY a JSON object in this exact format: "
     '{"characters": [{"id": "character_1", "bbox_2d": [x1, y1, x2, y2], '
     '"label": "short description", '
@@ -897,6 +898,100 @@ def _assign_exclusive(chars: list[CharacterMask], cfg: PipelineConfig) -> list[C
     )
 
 
+def _anchored_region(mask: np.ndarray, seeds: list[tuple[float, float]]) -> np.ndarray:
+    """Only components actually containing a supplied point; no fallback."""
+    _, labels = cv2.connectedComponents(mask.astype(np.uint8), connectivity=8)
+    selected = set()
+    h, w = mask.shape
+    for px, py in seeds:
+        x, y = int(round(px)), int(round(py))
+        if 0 <= x < w and 0 <= y < h and labels[y, x] > 0:
+            selected.add(int(labels[y, x]))
+    return np.isin(labels, list(selected)) if selected else np.zeros_like(mask, dtype=bool)
+
+
+def _assign_visible_ownership(
+    chars: list[CharacterMask], cfg: PipelineConfig,
+) -> tuple[list[CharacterMask], np.ndarray]:
+    """Mode B: preserve uncertain pixels, never let global depth or distance force ownership.
+
+    Scores from separately prompted SAM masks are not calibrated probabilities.
+    The configured margin is a heuristic, not a guarantee of correctness.
+    """
+    if not chars:
+        raise ValueError("No character masks")
+    probs = np.stack([c.prob for c in chars])
+    claimed = probs >= 0.5
+    counts = claimed.sum(axis=0)
+    winner = np.full(counts.shape, -1, dtype=np.int32)
+    winner[counts == 1] = np.argmax(claimed, axis=0)[counts == 1]
+    contested = counts > 1
+    if len(chars) > 1 and np.any(contested):
+        confidence = np.stack([_assignment_confidence(c, cfg) for c in chars])
+        confidence = np.where(claimed, confidence, -1.0)
+        best = np.argmax(confidence, axis=0)
+        top = np.sort(confidence, axis=0)[-2:]
+        strong = contested & ((top[1] - top[0]) > cfg.assign_conf_margin)
+        winner[strong] = best[strong]
+    # Semantic anchors are not a region mask. Check each exact pixel for
+    # disagreement, including a point claimed only by a different person.
+    anchors: dict[tuple[int, int], set[int]] = {}
+    h, w = winner.shape
+    for i, char in enumerate(chars):
+        for px, py in char.seeds:
+            x, y = int(round(px)), int(round(py))
+            if 0 <= x < w and 0 <= y < h and counts[y, x] > 0:
+                anchors.setdefault((y, x), set()).add(i)
+    for (y, x), ids in anchors.items():
+        if len(ids) == 1:
+            i = next(iter(ids))
+            # A point can break a close tie, but should not override a strong
+            # contradictory model decision. Flag that contradiction instead.
+            if claimed[i, y, x] and winner[y, x] in (-1, i):
+                winner[y, x] = i
+            else:
+                winner[y, x] = -1
+        else:
+            winner[y, x] = -1
+    unresolved = (counts > 0) & (winner < 0)
+    kept = []
+    for i, char in enumerate(chars):
+        owned = winner == i
+        if not np.any(owned):
+            print(f"人物 {char.character_id or i + 1} 無可確認像素", flush=True)
+            continue
+        # Keep assignment separate from matting confidence: no second threshold
+        # or cross-person transfer is allowed to change the chosen ownership.
+        char.prob = owned.astype(np.float32)
+        if char.logit is not None:
+            char.logit = np.where(owned, char.logit, -32.0).astype(np.float32)
+        ys, xs = np.nonzero(owned)
+        char.box = (float(xs.min()), float(ys.min()), float(xs.max()), float(ys.max()))
+        kept.append(char)
+    kept.sort(key=lambda c: (c.box[0], c.box[1]))
+    for i, char in enumerate(kept, 1):
+        char.name = f"人物{i}"
+    return kept, unresolved
+
+
+def _refine_owned_visible(
+    chars: list[CharacterMask], image: Image.Image, segmenter: AnimeSegmenter,
+    cfg: PipelineConfig, metrics: ScaleMetrics,
+) -> None:
+    """Refine alpha on the inside edge only, never change pixel ownership."""
+    if cfg.preserve_original:
+        return
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE,
+                                      (metrics.uncertain_kernel, metrics.uncertain_kernel))
+    for char in chars:
+        owned = char.prob > 0
+        core = cv2.erode(owned.astype(np.uint8), kernel) > 0
+        refined = _refine_on_crop(segmenter, image, owned, cfg)
+        # The visible owner must not vanish solely due to a matting model.
+        # Preserve opaque internal pixels; soften only the inner boundary.
+        char.prob = np.where(owned, np.where(core, 1.0, np.clip(refined, 0.5, 1.0)), 0.0).astype(np.float32)
+
+
 def _recover_unassigned_foreground(
     chars: list[CharacterMask],
     foreground: np.ndarray,
@@ -1063,7 +1158,7 @@ def _default_psd(
     *,
     preserve_original: bool = False,
 ) -> Path:
-    suffix = "" if mode == "a" else "_b"
+    suffix = "" if mode == "a" else "_b_ownership"
     if preserve_original:
         suffix += "_preserve"
     return ROOT / "output" / f"{src.stem}{suffix}.psd"
@@ -1458,6 +1553,8 @@ def _parse_point(raw: Any, width: int, height: int) -> tuple[float, float] | Non
     try:
         x, y = float(raw[0]), float(raw[1])
     except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(x) and math.isfinite(y)):
         return None
     scale = _rel_scale([x, y])
     px = x / scale * width
@@ -2377,7 +2474,8 @@ def _evaluate_mask_quality(
         fg_cover = float(np.count_nonzero(binary & solid_fg)) / float(area)
     exclude_leak = 0.0
     if excludes and area > 0:
-        leaked = binary & _exclude_union(binary.shape, excludes, positives)
+        safe_excludes = [b for b in excludes if _iou(b, box) == 0]
+        leaked = binary & _exclude_union(binary.shape, safe_excludes, positives)
         exclude_leak = float(np.count_nonzero(leaked)) / float(area)
     conflict = _conflict_ratio(binary, other_masks or [])
     reasons: list[str] = []
@@ -2444,7 +2542,10 @@ def _select_sam_mask(
         key = quality.rank() + (float(score),)
         if best_key is None or key > best_key:
             best_key = key
-            punched = _punch_excludes_from_mask(full, excludes or [], positives)
+            # Exclusion boxes are not segmentation masks. Never cut a rectangle
+            # through a character box; retain it for diagnostics instead.
+            safe_excludes = [b for b in (excludes or []) if _iou(b, box) == 0]
+            punched = _punch_excludes_from_mask(full, safe_excludes, positives)
             punched_logit = np.where(punched, full_logit, -32.0).astype(np.float32)
             best_mask = punched
             best_logit = punched_logit
@@ -2468,20 +2569,20 @@ def _character_negatives(
     own_anchors = list(character.positive) or [
         ((character.box[0] + character.box[2]) * 0.5, (character.box[1] + character.box[3]) * 0.5)
     ]
-    negatives: list[tuple[float, float]] = list(character.negative)
+    negatives: list[tuple[float, float]] = list(extra_negatives or []) + list(character.negative)
     for other in others:
         other_anchors = list(other.positive) or [
             ((other.box[0] + other.box[2]) * 0.5, (other.box[1] + other.box[3]) * 0.5)
         ]
-        candidates = list(other.positive) or [other_anchors[0]]
+        candidates = list(other.positive)  # a bbox center is not a verified foreign point
         for point in candidates:
             if _nearest_distance(point, other_anchors) <= _nearest_distance(point, own_anchors):
                 negatives.append(point)
     for box in excludes:
-        negatives.extend(_exclude_prompt_points(box))
-    if extra_negatives:
-        negatives.extend(extra_negatives)
-    return negatives
+        # A distraction rectangle may also cover a real person.
+        if _iou(box, character.box) == 0:
+            negatives.extend(_exclude_prompt_points(box))
+    return _unique_points(negatives)
 
 
 def _exclude_prompt_points(
@@ -2549,8 +2650,7 @@ def _prompt_points_for_character(
     other_boxes = [item.box for item in others]
     source = "qwen"
     positives = _unique_points(
-        list(extra_positives or [])
-        + _supplement_positive_points(character, others, cfg, shape, solid_fg)
+        list(extra_positives or []) + list(character.positive)
     )[: cfg.qwen_max_prompt_points]
     points: list[tuple[int, int]] = []
     labels: list[int] = []
@@ -2835,16 +2935,16 @@ def _segment_character(
         )
     if overlap_fail:
         conflict_points = list(extra_negatives or [])
-        if other_masks:
-            contested = chosen.copy()
-            for other in other_masks:
-                contested &= other.astype(bool)
-            conflict_points.extend(_mask_anchor_points(contested, 3))
+            # Shared pixels are not evidence of foreign ownership. Only use
+            # independently supported foreign points (provided by caller).
         retries.append(("衝突區負點重切", {"extra_negatives": conflict_points}))
     elif not quality.passed and not missing_parts:
         retries.append(("正點重試", {"positive_only": True}))
     if "吃進排除區" in quality.reasons:
-        leak = chosen & _exclude_union(chosen.shape, excludes, own_points)
+        safe_excludes = [b for b in excludes if _iou(b, character.box) == 0]
+        # The selected mask has already been punched. Avoid inventing
+        # negative points from the removed rectangle; existing prompts suffice.
+        leak = chosen & _exclude_union(chosen.shape, safe_excludes, own_points)
         leak_points = _mask_anchor_points(leak, 3)
         retries.append(
             (
@@ -2964,8 +3064,12 @@ def _detect_with_qwen(
         )
         if work is None:
             continue
-        if float(work.mask.mean()) < cfg.min_instance_area_ratio * 0.25:
-            print(f"略過過小的 Qwen 框 {index + 1}", flush=True)
+        if not np.any(work.mask):
+            print(f"略過空的 Qwen 遮罩 {index + 1}", flush=True)
+            continue
+        if (float(work.mask.mean()) < cfg.min_instance_area_ratio * 0.25
+                and not _mask_point_hits(work.mask, character.positive)):
+            print(f"略過沒有語意佐證的過小 Qwen 遮罩 {index + 1}", flush=True)
             continue
         works.append(work)
 
@@ -3000,14 +3104,20 @@ def _detect_with_qwen(
                     other_masks,
                 )
                 current.quality = quality
-                if quality.conflict_ratio <= cfg.mask_max_conflict_ratio:
+                if quality.conflict_ratio <= cfg.mask_max_conflict_ratio and not quality.foreign_hits:
                     continue
                 extra: list[tuple[float, float]] = []
                 for other in works:
                     if other.index == current.index:
                         continue
-                    contested = current.mask & other.mask
-                    extra.extend(_mask_anchor_points(contested, 3))
+                    # Sample the other person's exclusive, seed-supported core,
+                    # never the disputed intersection itself.
+                    exclusive = other.mask & ~current.mask
+                    for third in works:
+                        if third.index not in (current.index, other.index):
+                            exclusive &= ~third.mask
+                    exclusive = _anchored_region(exclusive, other.character.positive)
+                    extra.extend(_mask_anchor_points(exclusive, 3))
                 retry = _segment_character(
                     rgb,
                     sam,
@@ -3051,7 +3161,7 @@ def _detect_with_qwen(
             score=work.score,
             prob=_logit_to_prob(work.logit),
             box=work.character.box,
-            seeds=list(work.character.positive or work.positives),
+            seeds=list(work.character.positive),  # do not promote geometry fallback to semantic evidence
             logit=work.logit,
             retry_count=work.retry_count,
             quality_reasons=work.quality.reasons,
@@ -3576,48 +3686,23 @@ def split_image(job: SplitJob) -> tuple[Path, Path | None, list[CharacterMask]]:
             )
         finally:
             locator.unload()
-        protect_points = [point for char in detected for point in char.seeds]
-        protect_radius = max(1, int(round(metrics.diag * cfg.exclude_protect_diag_ratio)))
-        foreground = _apply_exclude_boxes(
-            foreground,
-            excludes,
-            protect_points,
-            protect_radius,
-        )
+        # Rectangular exclusion hints cannot erase genuine overlapping limbs.
+        safe_excludes = [b for b in excludes if all(_iou(b, c.box) == 0 for c in detected)]
+        foreground = _apply_exclude_boxes(foreground, safe_excludes)
         print(f"粗分割 {len(detected)} 人", flush=True)
-        filled = _prepare_characters(
-            image,
-            rgb,
-            detected,
-            segmenter,
-            cfg,
-            metrics,
-            crop_refine=True,
-            allow_overlap_split=False,
-            apply_refine=False,
-        )
-        _inherit_semantics(filled, detected)
-        print("依模型信心分配重疊像素", flush=True)
-        owned = _assign_exclusive(filled, cfg)
         if cfg.debug_dir is not None:
-            debug_root = Path(cfg.debug_dir) / job.input_path.stem
-            _write_conflict_map(debug_root, filled)
-        refined = _prepare_characters(
-            image,
-            rgb,
-            owned,
-            segmenter,
-            cfg,
-            metrics,
-            crop_refine=True,
-            allow_overlap_split=False,
-            apply_refine=True,
-        )
-        _inherit_semantics(refined, owned)
-        refined = _assign_exclusive(refined, cfg)
+            _write_conflict_map(debug_root, detected)  # before mutating masks
+        refined, unresolved = _assign_visible_ownership(detected, cfg)
+        # Do not assign missing foreground to a person based on proximity alone.
+        assigned = np.zeros(foreground.shape, dtype=bool)
+        for char in refined:
+            assigned |= char.prob > 0
+        unresolved |= (foreground > 128) & ~assigned
+        _refine_owned_visible(refined, image, segmenter, cfg, metrics)
         if cfg.debug_dir is not None:
-            debug_root = Path(cfg.debug_dir) / job.input_path.stem
             _write_debug_masks(debug_root, "05_refined_masks", refined)
+            _mask_preview(unresolved.astype(np.float32)).save(debug_root / "07_unresolved.png")
+        print(f"待確認前景 {int(unresolved.sum())} 像素", flush=True)
     else:
         print("偵測人物", flush=True)
         floor = min(cfg.score_threshold, cfg.low_score_floor)
@@ -3625,48 +3710,54 @@ def split_image(job: SplitJob) -> tuple[Path, Path | None, list[CharacterMask]]:
         print(f"粗分割 {len(detected)} 人", flush=True)
         refined = _prepare_characters(image, rgb, detected, segmenter, cfg, metrics)
 
-    print("對齊前景殘差", flush=True)
-    refined = _absorb_residual(
-        refined,
-        foreground,
-        image,
-        segmenter,
-        cfg,
-        metrics,
-        allow_new_instances=(job.mode != "b"),
-    )
     if job.mode == "b":
         ordered = refined
-        for index, char in enumerate(ordered, start=1):
-            if not char.name:
-                char.name = f"人物{index}"
     else:
+        print("對齊前景殘差", flush=True)
+        refined = _absorb_residual(refined, foreground, image, segmenter, cfg, metrics)
         ordered = _assign_exclusive(refined, cfg)
 
     if job.mode != "b" and (cfg.enable_limb_fix or cfg.enable_hand_fix):
         print("補正遮擋的肢體／手部", flush=True)
         ordered = _reassign_limbs(ordered, rgb, foreground, cfg, metrics, sam)
 
-    if not ordered:
+    if not ordered and job.mode != "b":
         raise SystemExit("沒有分離出人物")
 
-    recovered = _recover_unassigned_foreground(ordered, foreground, cfg)
-    if recovered:
-        _refresh_boxes(ordered, cfg.refine_threshold)
-    print(f"補回未分配前景 {recovered} 像素", flush=True)
+    if job.mode != "b":
+        recovered = _recover_unassigned_foreground(ordered, foreground, cfg)
+        if recovered:
+            _refresh_boxes(ordered, cfg.refine_threshold)
+        print(f"補回未分配前景 {recovered} 像素", flush=True)
     if cfg.debug_dir is not None:
         debug_root = Path(cfg.debug_dir) / job.input_path.stem
         debug_root.mkdir(parents=True, exist_ok=True)
         _write_debug_masks(debug_root, "06_final_masks", ordered)
         _write_debug_report(debug_root, ordered, foreground)
+        if job.mode == "b":
+            report_path = debug_root / "quality_report.json"
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            report["unresolved_pixels"] = int(unresolved.sum())
+            report["detected_people"] = len(detected)
+            report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
 
+    pending = None
+    if job.mode == "b" and np.any(unresolved):
+        rgba = np.asarray(original if original is not None else image.convert("RGBA"))
+        pending = Image.fromarray(np.where(unresolved[..., None], rgba, 0).astype(np.uint8))
     if original is not None:
         background, characters = _preserve_layers(original, ordered)
+        if pending is not None:
+            background = Image.fromarray(np.where(unresolved[..., None], 0, np.asarray(background)).astype(np.uint8))
     else:
         characters = [_cutout(rgb, char.prob, cfg) for char in ordered]
         alphas = [np.asarray(cut.getchannel("A")) for cut in characters]
+        if pending is not None:
+            alphas.append(np.asarray(pending.getchannel("A")))
         background = _inpaint_background(rgb, alphas, cfg)
     layers = [("背景", background)]
+    if pending is not None:
+        layers.append(("待確認前景", pending))
     for char, cut in zip(ordered, characters, strict=True):
         char.image = cut
         layers.append((char.name, cut))
