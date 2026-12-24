@@ -198,6 +198,11 @@ class PipelineConfig(BaseModel):
     mask_max_conflict_ratio: float = Field(default=0.22, ge=0.0, le=1.0)
     crop_retry_pad_ratio: float = Field(default=0.22, ge=0.0, le=0.6)
     assign_conf_margin: float = Field(default=0.08, ge=0.0, le=1.0)
+    # Mode B 重疊歸屬／雜點／邊緣處理（起始值，需用實圖調整）
+    assign_logit_margin: float = Field(default=1.0, ge=0.0)
+    limit_to_foreground: bool = True
+    island_min_area_ratio: float = Field(default=0.0001, ge=0.0, le=1.0)
+    matte_radius_diag_ratio: float = Field(default=0.002, ge=0.0005)
     refine_uncertain_diag_ratio: float = Field(default=0.008, ge=0.001)
     refine_core_threshold: float = Field(default=0.70, ge=0.0, le=1.0)
     exclude_protect_diag_ratio: float = Field(default=0.012, ge=0.0)
@@ -927,11 +932,14 @@ def _assign_visible_ownership(
     winner[counts == 1] = np.argmax(claimed, axis=0)[counts == 1]
     contested = counts > 1
     if len(chars) > 1 and np.any(contested):
-        confidence = np.stack([_assignment_confidence(c, cfg) for c in chars])
-        confidence = np.where(claimed, confidence, -1.0)
+        # 比較 logit，不比 sigmoid 機率：高信心時機率會飽和，差距永遠過不了門檻。
+        confidence = np.stack([
+            c.logit if c.logit is not None else (c.prob - 0.5) * 16.0 for c in chars
+        ])
+        confidence = np.where(claimed, confidence, -1e9)
         best = np.argmax(confidence, axis=0)
         top = np.sort(confidence, axis=0)[-2:]
-        strong = contested & ((top[1] - top[0]) > cfg.assign_conf_margin)
+        strong = contested & ((top[1] - top[0]) > cfg.assign_logit_margin)
         winner[strong] = best[strong]
     # Semantic anchors are not a region mask. Check each exact pixel for
     # disagreement, including a point claimed only by a different person.
@@ -974,22 +982,103 @@ def _assign_visible_ownership(
     return kept, unresolved
 
 
-def _refine_owned_visible(
-    chars: list[CharacterMask], image: Image.Image, segmenter: AnimeSegmenter,
-    cfg: PipelineConfig, metrics: ScaleMetrics,
+def _limit_to_foreground(
+    chars: list[CharacterMask], foreground: np.ndarray, kernel_size: int,
 ) -> None:
-    """Refine alpha on the inside edge only, never change pixel ownership."""
-    if cfg.preserve_original:
-        return
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE,
-                                      (metrics.uncertain_kernel, metrics.uncertain_kernel))
+    """歸屬前去掉跑到背景的遮罩。前景模型明顯漏掉整個人時不套用。"""
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kernel_size, kernel_size))
+    allow = cv2.dilate((foreground > 16).astype(np.uint8), kernel) > 0
+    for char in chars:
+        claimed = char.prob >= 0.5
+        if not np.any(claimed) or allow[claimed].mean() < 0.5:
+            continue
+        char.prob = np.where(allow, char.prob, 0.0).astype(np.float32)
+        if char.logit is not None:
+            char.logit = np.where(allow, char.logit, -32.0).astype(np.float32)
+
+
+def _remove_islands(chars: list[CharacterMask], min_area: int, shape: tuple[int, int]) -> np.ndarray:
+    """移出不含正點的小碎塊（最大塊一律保留），回傳移出的像素。"""
+    removed = np.zeros(shape, dtype=bool)
     for char in chars:
         owned = char.prob > 0
-        core = cv2.erode(owned.astype(np.uint8), kernel) > 0
-        refined = _refine_on_crop(segmenter, image, owned, cfg)
-        # The visible owner must not vanish solely due to a matting model.
-        # Preserve opaque internal pixels; soften only the inner boundary.
-        char.prob = np.where(owned, np.where(core, 1.0, np.clip(refined, 0.5, 1.0)), 0.0).astype(np.float32)
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(owned.astype(np.uint8), connectivity=8)
+        if count <= 2:
+            continue
+        drop = stats[:, cv2.CC_STAT_AREA] < min_area
+        drop[0] = False
+        drop[1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))] = False
+        for px, py in char.seeds:
+            x, y = int(round(px)), int(round(py))
+            if 0 <= x < owned.shape[1] and 0 <= y < owned.shape[0]:
+                drop[labels[y, x]] = False
+        take = drop[labels]
+        removed |= take
+        char.prob = np.where(take, 0.0, char.prob).astype(np.float32)
+    return removed
+
+
+def _nearest_index(sources: np.ndarray) -> np.ndarray:
+    """每個像素回傳最近 sources 像素的一維索引。"""
+    _, labels = cv2.distanceTransformWithLabels(
+        (~sources).astype(np.uint8), cv2.DIST_L2, cv2.DIST_MASK_5, labelType=cv2.DIST_LABEL_PIXEL,
+    )
+    lookup = np.zeros(int(labels.max()) + 1, dtype=np.int64)
+    lookup[labels[sources]] = np.flatnonzero(sources)
+    return lookup[labels]
+
+
+def _matte_layers(
+    rgb: np.ndarray,
+    chars: list[CharacterMask],
+    unresolved: np.ndarray,
+    fringe: np.ndarray,
+    radius: int,
+) -> list[Image.Image]:
+    """只處理人物與背景的交界帶：估 alpha 並去背景色。
+
+    人物內部、人物之間的分界、待確認像素都不重畫。
+    交界帶顏色無法用「前景＋背景混色」解釋時（例如黑色描線），保留原色與硬邊。
+    """
+    owners = np.zeros(rgb.shape[:2], dtype=np.int32)
+    for index, char in enumerate(chars, start=1):
+        owners[char.prob > 0] = index
+    union = owners > 0
+    color = rgb.copy()
+    alpha = union.astype(np.float32)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (radius * 2 + 1, radius * 2 + 1))
+    core = cv2.erode(union.astype(np.uint8), kernel) > 0
+    # 細髮絲、手指侵蝕後沒有核心，視為確定前景，避免整條消失。
+    thin = union & ~(cv2.dilate(core.astype(np.uint8), kernel) > 0)
+    sure_fg = core | thin
+    sure_bg = ~(cv2.dilate((union | fringe).astype(np.uint8), kernel) > 0) & ~unresolved
+    if np.any(sure_fg) and np.any(sure_bg):
+        band = ~sure_fg & ~sure_bg & ~unresolved
+        fg_at = _nearest_index(sure_fg)[band]
+        bg_at = _nearest_index(sure_bg)[band]
+        flat = rgb.reshape(-1, 3).astype(np.float32)
+        pixel = rgb[band].astype(np.float32)
+        front, back = flat[fg_at], flat[bg_at]
+        span = front - back
+        length = (span * span).sum(axis=1)
+        mix = np.clip(((pixel - back) * span).sum(axis=1) / np.maximum(length, 1.0), 0.0, 1.0)
+        residual = np.linalg.norm(pixel - back - mix[:, None] * span, axis=1)
+        reliable = (length > 30.0**2) & (residual < 25.0)
+        hard = (union | fringe)[band].astype(np.float32)
+        value = np.where(reliable, mix, hard)
+        value[value < 0.04] = 0.0
+        value[value > 0.96] = 1.0
+        alpha[band] = value
+        # 半透明像素改用鄰近人物內部色，移除混入的背景色。
+        soft = reliable & (value > 0.0) & (value < 1.0)
+        color[band] = np.where(soft[:, None], front, pixel).astype(np.uint8)
+        nearest_owner = owners.reshape(-1)[_nearest_index(union)[band]]
+        owners[band] = np.where(value > 0, nearest_owner, 0)
+    result = []
+    for index in range(1, len(chars) + 1):
+        layer_alpha = np.where(owners == index, np.round(alpha * 255.0), 0).astype(np.uint8)
+        result.append(Image.fromarray(np.dstack([color, layer_alpha]), mode="RGBA"))
+    return result
 
 
 def _recover_unassigned_foreground(
@@ -1062,7 +1151,12 @@ def _inpaint_background(
 ) -> Image.Image:
     covered = np.zeros(rgb.shape[:2], dtype=bool)
     for alpha in alphas:
-        covered |= alpha == 255
+        covered |= alpha > 0
+    # 外擴後再補，避免人物邊緣色殘留在背景，或被 inpaint 當成取樣來源。
+    size = cfg.inpaint_radius * 2 + 1
+    covered = cv2.dilate(
+        covered.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size)),
+    ) > 0
     if np.all(covered):
         # 全張都被遮住，沒有任何可供補背景的原始像素。
         return Image.new("RGBA", (rgb.shape[1], rgb.shape[0]))
@@ -3692,13 +3786,28 @@ def split_image(job: SplitJob) -> tuple[Path, Path | None, list[CharacterMask]]:
         print(f"粗分割 {len(detected)} 人", flush=True)
         if cfg.debug_dir is not None:
             _write_conflict_map(debug_root, detected)  # before mutating masks
+        if cfg.limit_to_foreground:
+            _limit_to_foreground(detected, foreground, metrics.med_kernel)
         refined, unresolved = _assign_visible_ownership(detected, cfg)
+        contested = unresolved.copy()
+        unresolved |= _remove_islands(
+            refined, max(16, int(metrics.area * cfg.island_min_area_ratio)), foreground.shape
+        )
         # Do not assign missing foreground to a person based on proximity alone.
         assigned = np.zeros(foreground.shape, dtype=bool)
         for char in refined:
             assigned |= char.prob > 0
         unresolved |= (foreground > 128) & ~assigned
-        _refine_owned_visible(refined, image, segmenter, cfg, metrics)
+        # 緊貼人物外緣的前景細環交給邊緣處理，不丟到待確認層。
+        matte_radius = max(2, int(round(metrics.diag * cfg.matte_radius_diag_ratio)))
+        fringe = np.zeros(foreground.shape, dtype=bool)
+        if not cfg.preserve_original:
+            size = matte_radius * 2 + 1
+            near = cv2.dilate(
+                assigned.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size)),
+            ) > 0
+            fringe = unresolved & ~contested & near & (foreground > 128)
+            unresolved &= ~fringe
         if cfg.debug_dir is not None:
             _write_debug_masks(debug_root, "05_refined_masks", refined)
             _mask_preview(unresolved.astype(np.float32)).save(debug_root / "07_unresolved.png")
@@ -3750,7 +3859,10 @@ def split_image(job: SplitJob) -> tuple[Path, Path | None, list[CharacterMask]]:
         if pending is not None:
             background = Image.fromarray(np.where(unresolved[..., None], 0, np.asarray(background)).astype(np.uint8))
     else:
-        characters = [_cutout(rgb, char.prob, cfg) for char in ordered]
+        if job.mode == "b":
+            characters = _matte_layers(rgb, ordered, unresolved, fringe, matte_radius)
+        else:
+            characters = [_cutout(rgb, char.prob, cfg) for char in ordered]
         alphas = [np.asarray(cut.getchannel("A")) for cut in characters]
         if pending is not None:
             alphas.append(np.asarray(pending.getchannel("A")))
