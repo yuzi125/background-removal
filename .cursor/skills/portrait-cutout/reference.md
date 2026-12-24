@@ -6,7 +6,8 @@
 
 | 檔案 | 角色 |
 |------|------|
-| `split_layers_ab_v2.py` | 泛用化 A/B。Mode B：Qwen 框／可見部位／遮擋／點／排除 → SAM 2 → ISNet；不走色塊切分。Mode A 保留舊分割。 |
+| `split_layers_c.py` | Mode C 主線。身分／部位提示拆可見人物。 |
+| `base.py` | Mode C 共用核心：Qwen 解析、精修、幾何工具、PSD／CLIP 輸出。 |
 | `split_layers.py` | 基線拆層。絕對像素常數、預設 `_drop_corner_marks`。只做對照，除非使用者指定改它。 |
 | `remove_bg.py` | 整圖去背。提供 `defringe`、`harden_alpha`、`iter_inputs`、`get_session`。 |
 | `docs/本地人物去背任務.md` | 切緣任務與舊 A/B 表（文件仍寫 `split_layers.py`；實作主線以 v2 為準）。 |
@@ -33,15 +34,9 @@
 ```powershell
 uv sync
 python remove_bg.py
-python split_layers_ab_v2.py --mode a
-python split_layers_ab_v2.py --mode b
-python split_layers_ab_v2.py --profile path\to\profile.json
-python split_layers_ab_v2.py --score 0.30 --refine-score 0.30
-python split_layers_ab_v2.py --no-overlap-split
-python split_layers_ab_v2.py --enable-limb-fix
-python split_layers_ab_v2.py --enable-hand-fix
-python split_layers_ab_v2.py --enable-legacy-patches
-python split_layers_ab_v2.py --mode b --no-mask-retry
+python split_layers_c.py --retry-overlap --debug-dir output\debug_c
+python split_layers_c.py --retry-overlap --preserve-original
+python split_layers_c.py --hints-dir output\debug_c
 ```
 
 批次不要加 `-o`。不要在預設指令裡寫死任何檔名。

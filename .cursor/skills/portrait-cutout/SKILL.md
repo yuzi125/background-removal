@@ -4,7 +4,7 @@ description: >-
   Guides local 2D character cutout and per-character layer splitting for this
   portrait-cutout repo, including Mode A/B, mask/edge quality, A/B experiments,
   and generalization-first code changes. Use when working on 去背, 拆層, split_layers,
-  split_layers_ab_v2, remove_bg, 毛邊, 白邊, Mode A/B, Qwen, SAM, PSD/CLIP layers,
+  split_layers_c, base.py, remove_bg, 毛邊, 白邊, Mode C, Qwen, SAM, PSD/CLIP layers,
   or when editing pipeline thresholds and heuristics.
 ---
 
@@ -50,7 +50,7 @@ Mode B **禁止**走 `_split_overlapping`／`_color_components`。人數以 Qwen
 
 | 使用者意圖 | 用哪個腳本 |
 |------------|------------|
-| 改拆層品質、A/B、泛化、Mode A/B | `split_layers_ab_v2.py`（主線） |
+| 多人拆層、Mode C | `split_layers_c.py`（主線，核心在 `base.py`） |
 | 對照舊行為 | `split_layers.py`（基線，含絕對像素與預設角落補丁） |
 | 只要整圖透明 PNG、不拆多人 | `remove_bg.py` |
 
@@ -64,10 +64,10 @@ Mode B **禁止**走 `_split_overlapping`／`_color_components`。人數以 Qwen
 uv sync
 .\.venv\Scripts\Activate.ps1
 python remove_bg.py
-python split_layers_ab_v2.py --mode b
+python split_layers_c.py --retry-overlap
 ```
 
-有 GPU 與 Qwen 權重時用 `--mode b`。無權重時不要改下載官方有審查版；可暫用 `--mode a`。
+有 GPU 與 Qwen 權重時用 Mode C。無權重時不要改下載官方有審查版。
 
 ## 工作流程
 
@@ -92,7 +92,7 @@ Task Progress:
 原圖 → Qwen 出人物框、可見部位、遮擋關係、正負點、排除框 → SAM 2（保留 logits）→ 遮罩品質驗證，缺可見部位或未通過就改提示重切 → 信心接近時依遮擋關係互斥歸屬 → ISNet 只修不確定區 → 不強制分配無法確認的前景。
 
 ```powershell
-python split_layers_ab_v2.py --mode b
+python split_layers_c.py --retry-overlap
 ```
 
 - 權重目錄：`models/qwen3-vl-8b-uncensored`（或環境變數 `QWEN_VL_DIR`）。
@@ -111,7 +111,7 @@ python split_layers_ab_v2.py --mode b
 原圖 → AnimeSegmenter + `isnet-anime` 前景引導 → 精修 → 必要時色塊拆重疊 → 互斥歸屬 → cutout → 背景 inpaint。
 
 ```powershell
-python split_layers_ab_v2.py --mode a
+python split_layers.py
 ```
 
 無 Qwen 權重、或只要 CPU 對照時使用。

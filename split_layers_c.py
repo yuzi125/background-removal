@@ -14,7 +14,7 @@ from pydantic import Field
 from scipy.optimize import linear_sum_assignment
 from skimage.graph import MCP_Geometric
 
-import split_layers_ab_v2_ownership as base
+import base
 
 SAM_DIR = base.MODEL_DIR / "sam2.1-hiera-large"
 LAMA_PATH = base.MODEL_DIR / "lama" / "lama_fp32.onnx"
