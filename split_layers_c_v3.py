@@ -1,10 +1,11 @@
-"""Mode C v3：全圖身分定位、長寬比自適應分塊推論與人物局部精修。"""
+"""Mode C v4：自適應分塊、GPU 優先 ONNX 與分階段模型管理。"""
 
 from __future__ import annotations
 
 import argparse
 import json
 import re
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -84,12 +85,10 @@ class Evidence:
 
 def _detect_yolo(model_path: Path, image: Image.Image, threshold: float) -> list[Box]:
     """解碼 deepghs 單類別 YOLO 的中心座標，移除 letterbox 邊界。"""
-    from onnxruntime import InferenceSession
-
-    detector = InferenceSession(str(model_path), providers=["CPUExecutionProvider"])
+    detector = base.create_onnx_session(model_path)
     canvas, dx, dy, w, h = base._letterbox(image, 640, 640, (114, 114, 114))
     blob = np.asarray(canvas, dtype=np.float32).transpose(2, 0, 1)[None] / 255
-    rows = detector.run(["output0"], {"images": blob})[0][0].T
+    rows = base.run_onnx(detector, ["output0"], {"images": blob}, model_path.parent.name)[0][0].T
     rows = rows[rows[:, 4] >= threshold]
     if not len(rows):
         return []
@@ -249,6 +248,7 @@ def locate_batch(
 ) -> dict[Path, Scene]:
     """只載入一次 Qwen，僅保留定位結果；可從人工校正的 JSON 重跑。"""
     scenes: dict[Path, Scene] = {}
+    pending = {}
     locator = base._QwenLocator(cfg) if hints_dir is None else None
     try:
         for path in paths:
@@ -268,6 +268,15 @@ def locate_batch(
                 )
             if not people:
                 raise ValueError(f"{path.name} 沒有有效人物框，請檢查定位結果")
+            pending[path] = (payload, people, excludes)
+    finally:
+        if locator is not None:
+            locator.unload()
+    # Qwen 已釋放，才載入 YOLO；定位模型只需各載入一次。
+    try:
+        for path, (payload, people, excludes) in pending.items():
+            with Image.open(path) as source:
+                image = work_image(source, cfg)
             align_faces(people, detect_faces(image, cfg))
             detected = (
                 _detect_yolo(HAND_PATH, image, cfg.hand_threshold)
@@ -287,8 +296,7 @@ def locate_batch(
                 flush=True,
             )
     finally:
-        if locator is not None:
-            locator.unload()
+        base.release_onnx_sessions(FACE_PATH, HAND_PATH)
     return scenes
 
 
@@ -552,9 +560,7 @@ def assign_regions(
 
 def lama_fill(rgb: np.ndarray, covered: np.ndarray, pad_ratio: float) -> np.ndarray:
     """LaMa FP32 固定 512×512，輸入 0..1、輸出 0..255。"""
-    from onnxruntime import InferenceSession
-
-    model = InferenceSession(str(LAMA_PATH), providers=["CPUExecutionProvider"])
+    model = base.create_onnx_session(LAMA_PATH)
     image = cv2.resize(rgb, (512, 512), interpolation=cv2.INTER_AREA)
     mask = cv2.resize(covered.astype(np.float32), (512, 512), interpolation=cv2.INTER_AREA)
     # 排除模型在輪廓外殘留的混色，只擴大補圖取樣區，不擴大寫回區。
@@ -568,7 +574,7 @@ def lama_fill(rgb: np.ndarray, covered: np.ndarray, pad_ratio: float) -> np.ndar
         "image": image.transpose(2, 0, 1)[None].astype(np.float32) / 255.0,
         "mask": (mask > 0).astype(np.float32)[None, None],
     }
-    out = model.run(["output"], inputs)[0][0].transpose(1, 2, 0)
+    out = base.run_onnx(model, ["output"], inputs, "LaMa")[0][0].transpose(1, 2, 0)
     return cv2.resize(np.clip(out, 0, 255).astype(np.uint8), rgb.shape[1::-1])
 
 
@@ -625,6 +631,7 @@ def split_scene(
     edge = cv2.dilate(foreground.astype(np.uint8), np.ones((size, size), np.uint8))
     foreground |= (edge > 0) & (alpha > cfg.alpha_low)
     locks = hand_masks(hands, sam, foreground, cfg)
+    sam.features = None  # 後續不再使用當張圖的 GPU embedding。
     owners = assign_regions(np.asarray(image), foreground, evidence, cfg, locks)
     if cfg.debug_dir is not None:
         root = cfg.debug_dir / path.stem
@@ -652,7 +659,7 @@ def split_scene(
         raise ValueError(f"{path.name} 人物 {missing} 無可靠遮罩，未覆寫成品。請檢查 points.json")
     layers = build_layers(source, owners, foreground, len(people), cfg)
     base._log_composite(source, layers, preserve_original=True)
-    suffix = "_c_v3_preserve" if cfg.preserve_original else "_c_v3"
+    suffix = "_c_v4_preserve" if cfg.preserve_original else "_c_v4"
     psd = base.ROOT / "output" / f"{path.stem}{suffix}.psd"
     base._save_psd(psd, layers, original=source)
     folder = psd.with_suffix("")
@@ -669,6 +676,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", type=Path, nargs="?", default=base.ROOT / "data")
     parser.add_argument("--profile", type=Path)
+    parser.add_argument("--onnx-device", choices=("auto", "cpu"), help="ONNX 裝置：auto（GPU 優先）或 cpu")
     parser.add_argument("--work-max-side", type=int, help="工作解析度長邊上限（預設 2048）")
     parser.add_argument("--no-adaptive-tiles", action="store_true", help="停用分塊，僅使用原本全圖推論")
     parser.add_argument("--debug-dir", type=Path, help="輸出定位 JSON 與各階段遮罩")
@@ -677,6 +685,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--preserve-original", action="store_true", help="遮擋處留透明，停用 LaMa")
     args = parser.parse_args(argv)
     data = json.loads(args.profile.read_text(encoding="utf-8")) if args.profile else {}
+    if args.onnx_device is not None:
+        data["onnx_device"] = args.onnx_device
     if args.work_max_side is not None:
         data["work_max_side"] = args.work_max_side
     if args.no_adaptive_tiles:
@@ -705,15 +715,27 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("Mode C 需要 CUDA 版 PyTorch")
     if not HAND_PATH.is_file():
         print(f"提醒：找不到 {HAND_PATH}，只使用定位 JSON 內的手部資料")
-    scenes = locate_batch(paths, cfg, args.hints_dir)
-    if not args.hints_dir:
-        print(f"Qwen 峰值 {torch.cuda.max_memory_allocated() / 2**30:.2f} GiB")
+    base.configure_onnx(cfg.onnx_device)
     torch.cuda.reset_peak_memory_stats()
-    sam = SamLarge()
-    segmenter = base.AnimeSegmenter()
-    for path, scene in scenes.items():
-        split_scene(path, scene, sam, segmenter, cfg)
-    print(f"SAM 峰值 {torch.cuda.max_memory_allocated() / 2**30:.2f} GiB")
+    started = time.perf_counter()
+    try:
+        scenes = locate_batch(paths, cfg, args.hints_dir)
+        print(f"定位階段耗時 {time.perf_counter() - started:.2f} 秒", flush=True)
+        print(f"定位階段 PyTorch 峰值 {torch.cuda.max_memory_allocated() / 2**30:.2f} GiB")
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats()
+        sam = SamLarge()
+        segmenter = base.AnimeSegmenter()
+        for path, scene in scenes.items():
+            image_start = time.perf_counter()
+            split_scene(path, scene, sam, segmenter, cfg)
+            print(f"{path.name} 分割與輸出耗時 {time.perf_counter() - image_start:.2f} 秒", flush=True)
+        print(f"分割階段 PyTorch 峰值 {torch.cuda.max_memory_allocated() / 2**30:.2f} GiB（不含 ONNX）")
+        del sam, segmenter
+    finally:
+        base.print_onnx_stats()
+        base.release_onnx_sessions()
+    print(f"總耗時 {time.perf_counter() - started:.2f} 秒", flush=True)
     return 0
 
 

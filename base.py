@@ -7,14 +7,15 @@ import json
 import math
 import os
 import re
+import time
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import cv2
 import numpy as np
-from onnxruntime import InferenceSession
+import onnxruntime as ort
 from PIL import Image
 from pydantic import BaseModel, Field
 from remove_bg import iter_inputs
@@ -62,6 +63,7 @@ class PipelineConfig(BaseModel):
     # 比例化幾何參數（相對於影像面積或對角線）
     work_max_side: int = Field(default=768, ge=256)
     adaptive_tiles: bool = False
+    onnx_device: Literal["auto", "cpu"] = "auto"
     foreground_encoder_width: int = Field(default=684, ge=32)
     foreground_encoder_height: int = Field(default=1024, ge=32)
     tile_min_utilization: float = Field(default=0.75, gt=0, le=1)
@@ -285,6 +287,7 @@ def _resize_longest(array: np.ndarray, max_side: int) -> tuple[np.ndarray, float
 
 
 
+@dataclass
 class CharacterMask:
     score: float
     prob: np.ndarray
@@ -417,15 +420,133 @@ def _encoder_size(session: Any, fallback: tuple[int, int]) -> tuple[int, int]:
     return _fixed_side(shape, 3, fallback[0]), _fixed_side(shape, 2, fallback[1])
 
 
+# 單程序、循序推論：模型 Session 依階段重用，保留原生模型精度。
+_ONNX_DEVICE = "auto"
+_ONNX_CACHE: dict[Path, Any] = {}
+_FOREGROUND_SESSION: Any = None
+_ONNX_STATS: dict[str, list[float]] = {}
+_GPU = "CUDAExecutionProvider"
+_CPU = "CPUExecutionProvider"
+
+
+def configure_onnx(device: Literal["auto", "cpu"] = "auto") -> None:
+    global _ONNX_DEVICE, _FOREGROUND_SESSION
+    _ONNX_DEVICE = device
+    _ONNX_CACHE.clear()
+    _FOREGROUND_SESSION = None
+    _ONNX_STATS.clear()
+    # PyTorch 已由主程式載入；新版 ORT 可額外預載 CUDA/cuDNN DLL。
+    if device == "auto" and _GPU in ort.get_available_providers():
+        preload = getattr(ort, "preload_dlls", None)
+        if preload is not None:
+            try:
+                preload()
+            except Exception as exc:
+                print(f"ONNX DLL 預載警告：{exc}", flush=True)
+    print(f"ONNX 可用 providers：{ort.get_available_providers()}", flush=True)
+
+
+def _onnx_providers() -> list[str]:
+    if _ONNX_DEVICE == "auto" and _GPU in ort.get_available_providers():
+        return [_GPU, _CPU]
+    return [_CPU]
+
+
+def _report_provider(label: str, session: Any) -> None:
+    print(f"ONNX {label}：{session.get_providers()}", flush=True)
+
+
+def create_onnx_session(model_path: Path) -> Any:
+    path = Path(model_path).resolve()
+    if path not in _ONNX_CACHE:
+        providers = _onnx_providers()
+        try:
+            session = ort.InferenceSession(str(path), providers=providers)
+        except Exception as exc:
+            if _GPU not in providers:
+                raise
+            print(f"ONNX {path.parent.name}/{path.name} GPU 初始化失敗，改用 CPU：{exc}", flush=True)
+            session = ort.InferenceSession(str(path), providers=[_CPU])
+        _report_provider(f"{path.parent.name}/{path.name}", session)
+        _ONNX_CACHE[path] = session
+    return _ONNX_CACHE[path]
+
+
+def release_onnx_sessions(*model_paths: Path) -> None:
+    global _FOREGROUND_SESSION
+    if model_paths:
+        for path in model_paths:
+            _ONNX_CACHE.pop(Path(path).resolve(), None)
+    else:
+        _ONNX_CACHE.clear()
+        _FOREGROUND_SESSION = None
+    gc.collect()
+
+
+def _run_with_cpu_fallback(label: str, session: Any, run: Any) -> Any:
+    start = time.perf_counter()
+    before = session.get_providers()
+    try:
+        try:
+            return run()
+        except Exception as exc:
+            # 不吞掉輸入形狀、模型資料等與裝置無關的錯誤。
+            message = str(exc).lower()
+            gpu_error = any(word in message for word in (
+                "cuda", "cudnn", "cublas", "cufft", "out of memory", "outofmemory",
+                "failed to allocate", "failed to find memory", "bfc arena",
+                "execution provider", "ep failure", "epfail",
+            ))
+            if _GPU not in session.get_providers() or not gpu_error:
+                raise
+            print(f"ONNX {label} GPU 推論失敗，改用 CPU：{exc}", flush=True)
+            session.set_providers([_CPU])
+            return run()
+    finally:
+        if session.get_providers() != before:
+            _report_provider(label, session)
+        stats = _ONNX_STATS.setdefault(label, [0, 0.0])
+        stats[0] += 1
+        stats[1] += time.perf_counter() - start
+
+
+def run_onnx(session: Any, outputs: Any, inputs: dict, label: str) -> Any:
+    return _run_with_cpu_fallback(label, session, lambda: session.run(outputs, inputs))
+
+
+def print_onnx_stats() -> None:
+    for label, (count, elapsed) in _ONNX_STATS.items():
+        print(f"ONNX {label}：{int(count)} 次，合計 {elapsed:.2f} 秒", flush=True)
+
+
+def _get_foreground_session() -> Any:
+    # 沿用專案的 rembg session 工廠，避免改變既有權重與預處理。
+    global _FOREGROUND_SESSION
+    if _FOREGROUND_SESSION is None:
+        from remove_bg import get_session
+
+        session = get_session("isnet-anime")
+        inner = getattr(session, "inner_session", session)
+        providers = _onnx_providers()
+        if inner.get_providers() != providers:
+            try:
+                inner.set_providers(providers)
+            except Exception as exc:
+                if _GPU not in providers:
+                    raise
+                print(f"ISNet-Anime GPU 初始化失敗，改用 CPU：{exc}", flush=True)
+                inner.set_providers([_CPU])
+        _report_provider("ISNet-Anime", inner)
+        _FOREGROUND_SESSION = session
+    return _FOREGROUND_SESSION
+
+
 class AnimeSegmenter:
     """ISNet 邊緣精修。Mode C 只使用 refine。"""
 
     def __init__(self) -> None:
         _download(REFINE_URL, MODEL_DIR / REFINE_NAME)
-        self.refine_session = InferenceSession(
-            str(MODEL_DIR / REFINE_NAME),
-            providers=["CPUExecutionProvider"],
-        )
+        self.refine_session = create_onnx_session(MODEL_DIR / REFINE_NAME)
         refine_input = self.refine_session.get_inputs()[0]
         self.refine_input = refine_input.name
         self.refine_size = _fixed_side(tuple(refine_input.shape), 2, 1024)
@@ -441,7 +562,7 @@ class AnimeSegmenter:
         img_np = np.asarray(img_pad, dtype=np.float32) / 255.0
         seg_np = np.asarray(mask_pad, dtype=np.float32) / 255.0
         blob = np.concatenate([img_np.transpose(2, 0, 1), seg_np[None]], axis=0)[None]
-        logits = self.refine_session.run(None, {self.refine_input: blob})[0][0, 0]
+        logits = run_onnx(self.refine_session, None, {self.refine_input: blob}, "ISNet-DIS Refiner")[0][0, 0]
         prob = _sigmoid(logits)
         if prob.shape != (height, width):
             prob = cv2.resize(prob, (width, height), interpolation=cv2.INTER_LINEAR)
@@ -451,13 +572,12 @@ class AnimeSegmenter:
 
 def _foreground_alpha(image: Image.Image, cfg: PipelineConfig | None = None) -> np.ndarray:
     from rembg import remove
-    from remove_bg import get_session
-
-    session = get_session("isnet-anime")
+    session = _get_foreground_session()
+    inner = getattr(session, "inner_session", session)
     rgb = image.convert("RGB")
 
     def predict(crop: Image.Image) -> np.ndarray:
-        cut = remove(crop, session=session)
+        cut = _run_with_cpu_fallback("ISNet-Anime", inner, lambda: remove(crop, session=session))
         if not isinstance(cut, Image.Image):
             cut = Image.fromarray(np.asarray(cut))
         return np.asarray(cut.convert("RGBA").resize(crop.size))[..., 3]
@@ -465,7 +585,6 @@ def _foreground_alpha(image: Image.Image, cfg: PipelineConfig | None = None) -> 
     alpha = predict(rgb)
     if cfg is None or not cfg.adaptive_tiles or cfg.tile_global_weight == 1:
         return alpha
-    inner = getattr(session, "inner_session", session)
     encoder_size = _encoder_size(inner, (cfg.foreground_encoder_width, cfg.foreground_encoder_height))
     windows = _tile_windows(rgb.size, encoder_size, cfg)
     if windows:
