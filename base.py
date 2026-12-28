@@ -61,6 +61,13 @@ class PipelineConfig(BaseModel):
 
     # 比例化幾何參數（相對於影像面積或對角線）
     work_max_side: int = Field(default=768, ge=256)
+    adaptive_tiles: bool = False
+    foreground_encoder_width: int = Field(default=684, ge=32)
+    foreground_encoder_height: int = Field(default=1024, ge=32)
+    tile_min_utilization: float = Field(default=0.75, gt=0, le=1)
+    tile_overlap: float = Field(default=0.25, gt=0, lt=0.5)
+    tile_max_count: int = Field(default=6, ge=2, le=32)
+    tile_global_weight: float = Field(default=0.2, ge=0, le=1)
     hole_fill_max_area_ratio: float = Field(default=0.0005, ge=0.0)
     dilate_kernel_diag_ratio: float = Field(default=0.004, ge=0.001)
     core_radius_diag_ratio: float = Field(default=0.015, ge=0.002)
@@ -236,20 +243,18 @@ def _letterbox(
 
 def _resize_pad(
     image: Image.Image,
-    size: int,
+    size: int | tuple[int, int],
     pad_value: int | tuple[int, int, int],
 ) -> tuple[Image.Image, tuple[int, int, int, int]]:
-    scale = size / max(image.size)
-    new_w = max(1, int(image.width * scale))
-    new_h = max(1, int(image.height * scale))
+    width, height = (size, size) if isinstance(size, int) else size
+    scale = min(width / image.width, height / image.height)
+    new_w = min(width, max(1, round(image.width * scale)))
+    new_h = min(height, max(1, round(image.height * scale)))
     resized = image.resize((new_w, new_h), Image.Resampling.BILINEAR)
-    pad_w = (size - resized.width) // 2
-    pad_h = (size - resized.height) // 2
-    canvas = Image.new(image.mode, (size, size), pad_value)
-    canvas.paste(resized, (pad_w, pad_h))
-    top, bottom = pad_h, size - resized.height - pad_h
-    left, right = pad_w, size - resized.width - pad_w
-    return canvas, (top, bottom, left, right)
+    left, top = (width - new_w) // 2, (height - new_h) // 2
+    canvas = Image.new(image.mode, (width, height), pad_value)
+    canvas.paste(resized, (left, top))
+    return canvas, (top, height - new_h - top, left, width - new_w - left)
 
 
 
@@ -329,6 +334,89 @@ class QwenCharacter:
 
 
 
+def _tile_windows(
+    size: tuple[int, int], encoder_size: tuple[int, int], cfg: PipelineConfig,
+) -> list[tuple[int, int, int, int]]:
+    """沿相對較長的軸切片；保留短軸上下文，限制推論次數。"""
+    width, height = size
+    ew, eh = encoder_size
+    ratio = width * eh / (height * ew)
+    utilization = min(ratio, 1 / ratio)
+    if not cfg.adaptive_tiles or utilization >= cfg.tile_min_utilization:
+        return []
+    horizontal = ratio > 1
+    length = width if horizontal else height
+    target = height * ew / eh if horizontal else width * eh / ew
+    # 圖片非常寬／高時，增加單塊跨度，避免超過推論預算或留下缺口。
+    min_span = length / (1 + (cfg.tile_max_count - 1) * (1 - cfg.tile_overlap))
+    span = min(length, max(1, int(np.ceil(max(target, min_span)))))
+    if span == length:
+        return []
+    count = min(cfg.tile_max_count, 1 + int(np.ceil((length - span) / (span * (1 - cfg.tile_overlap)))))
+    starts = np.rint(np.linspace(0, length - span, count)).astype(int)
+    return [
+        (int(start), 0, int(start) + span, height) if horizontal
+        else (0, int(start), width, int(start) + span)
+        for start in starts
+    ]
+
+
+def _blend_tiles(
+    global_map: np.ndarray,
+    windows: list[tuple[int, int, int, int]],
+    predict: Any,
+    cfg: PipelineConfig,
+) -> np.ndarray:
+    """在重疊區線性羽化機率，再融合全圖結果；不混合離散人物 ID。"""
+    if not windows or cfg.tile_global_weight == 1:
+        return global_map
+    height, width = global_map.shape
+    total = np.zeros((height, width), dtype=np.float32)
+    weights = np.zeros_like(total)
+    horizontal = windows[0][2] - windows[0][0] < width
+    for i, box in enumerate(windows):
+        l, t, r, b = box
+        local = predict(box)
+        if local is None:
+            continue
+        local = np.asarray(local, dtype=np.float32)
+        if local.shape != (b - t, r - l):
+            raise ValueError(f"分塊遮罩尺寸錯誤：{local.shape}，預期 {(b - t, r - l)}")
+        start, end = (l, r) if horizontal else (t, b)
+        w = np.ones(end - start, dtype=np.float32)
+        if i:
+            prev_end = windows[i - 1][2 if horizontal else 3]
+            overlap = min(len(w), max(0, prev_end - start))
+            if overlap:
+                w[:overlap] *= (np.arange(overlap, dtype=np.float32) + 0.5) / overlap
+        if i + 1 < len(windows):
+            next_start = windows[i + 1][0 if horizontal else 1]
+            overlap = min(len(w), max(0, end - next_start))
+            if overlap:
+                w[-overlap:] *= (np.arange(overlap, 0, -1, dtype=np.float32) - 0.5) / overlap
+        w = w[None, :] if horizontal else w[:, None]
+        total[t:b, l:r] += local * w
+        weights[t:b, l:r] += w
+    fused = global_map.astype(np.float32, copy=True)
+    covered = weights > 0
+    local_map = np.divide(total, weights, out=total, where=covered)
+    g = cfg.tile_global_weight
+    fused[covered] = g * fused[covered] + (1 - g) * local_map[covered]
+    if np.issubdtype(global_map.dtype, np.integer):
+        fused = np.rint(fused)
+    return fused.astype(global_map.dtype)
+
+
+def _encoder_size(session: Any, fallback: tuple[int, int]) -> tuple[int, int]:
+    """NCHW 實際模型尺寸優先；未知／動態維度沿用保守的預設尺寸。"""
+    if session is None or not hasattr(session, "get_inputs"):
+        return fallback
+    shape = tuple(session.get_inputs()[0].shape)
+    if len(shape) != 4:
+        return fallback
+    return _fixed_side(shape, 3, fallback[0]), _fixed_side(shape, 2, fallback[1])
+
+
 class AnimeSegmenter:
     """ISNet 邊緣精修。Mode C 只使用 refine。"""
 
@@ -341,30 +429,48 @@ class AnimeSegmenter:
         refine_input = self.refine_session.get_inputs()[0]
         self.refine_input = refine_input.name
         self.refine_size = _fixed_side(tuple(refine_input.shape), 2, 1024)
+        self.encoder_size = _encoder_size(self.refine_session, (1024, 1024))
 
     def refine(self, image: Image.Image, coarse: Image.Image) -> np.ndarray:
         rgb = image.convert("RGB")
-        img_pad, (top, bottom, left, right) = _resize_pad(rgb, self.refine_size, (0, 0, 0))
-        mask_pad, _pads = _resize_pad(coarse.convert("L"), self.refine_size, 0)
-        img_np = np.asarray(img_pad).astype(np.float32) / 255.0
-        seg_np = np.asarray(mask_pad).astype(np.float32) / 255.0
+        if coarse.size != rgb.size:
+            raise ValueError("精修影像與遮罩尺寸不一致")
+        width, height = self.encoder_size
+        img_pad, (top, bottom, left, right) = _resize_pad(rgb, self.encoder_size, (0, 0, 0))
+        mask_pad, _ = _resize_pad(coarse.convert("L"), self.encoder_size, 0)
+        img_np = np.asarray(img_pad, dtype=np.float32) / 255.0
+        seg_np = np.asarray(mask_pad, dtype=np.float32) / 255.0
         blob = np.concatenate([img_np.transpose(2, 0, 1), seg_np[None]], axis=0)[None]
         logits = self.refine_session.run(None, {self.refine_input: blob})[0][0, 0]
         prob = _sigmoid(logits)
-        cropped = prob[top : self.refine_size - bottom, left : self.refine_size - right]
-        resized = Image.fromarray(np.clip(cropped * 255.0, 0, 255).astype(np.uint8))
-        resized = resized.resize(rgb.size, Image.Resampling.BILINEAR)
-        return np.asarray(resized, dtype=np.float32) / 255.0
+        if prob.shape != (height, width):
+            prob = cv2.resize(prob, (width, height), interpolation=cv2.INTER_LINEAR)
+        cropped = prob[top:height-bottom, left:width-right]
+        return cv2.resize(cropped, rgb.size, interpolation=cv2.INTER_LINEAR).astype(np.float32)
 
 
-def _foreground_alpha(image: Image.Image) -> np.ndarray:
+def _foreground_alpha(image: Image.Image, cfg: PipelineConfig | None = None) -> np.ndarray:
     from rembg import remove
     from remove_bg import get_session
 
-    cut = remove(image.convert("RGB"), session=get_session("isnet-anime"))
-    if not isinstance(cut, Image.Image):
-        cut = Image.fromarray(np.asarray(cut))
-    return np.asarray(cut.convert("RGBA").resize(image.size))[..., 3]
+    session = get_session("isnet-anime")
+    rgb = image.convert("RGB")
+
+    def predict(crop: Image.Image) -> np.ndarray:
+        cut = remove(crop, session=session)
+        if not isinstance(cut, Image.Image):
+            cut = Image.fromarray(np.asarray(cut))
+        return np.asarray(cut.convert("RGBA").resize(crop.size))[..., 3]
+
+    alpha = predict(rgb)
+    if cfg is None or not cfg.adaptive_tiles or cfg.tile_global_weight == 1:
+        return alpha
+    inner = getattr(session, "inner_session", session)
+    encoder_size = _encoder_size(inner, (cfg.foreground_encoder_width, cfg.foreground_encoder_height))
+    windows = _tile_windows(rgb.size, encoder_size, cfg)
+    if windows:
+        print(f"前景精修：{len(windows)} 塊；模型輸入 {encoder_size[0]}×{encoder_size[1]}", flush=True)
+    return _blend_tiles(alpha, windows, lambda box: predict(rgb.crop(box)), cfg)
 
 
 
@@ -1073,6 +1179,16 @@ def _refine_on_crop(
     crop_image = image.crop((x1, y1, x2, y2))
     crop_mask = Image.fromarray(filled[y1:y2, x1:x2].astype(np.uint8) * 255)
     crop_prob = segmenter.refine(crop_image, crop_mask)
+    if cfg.adaptive_tiles and cfg.tile_global_weight < 1:
+        windows = _tile_windows(crop_image.size, segmenter.encoder_size, cfg)
+
+        def predict(window: tuple[int, int, int, int]) -> np.ndarray | None:
+            local_mask = crop_mask.crop(window)
+            if not local_mask.getbbox():
+                return None
+            return segmenter.refine(crop_image.crop(window), local_mask)
+
+        crop_prob = _blend_tiles(crop_prob, windows, predict, cfg)
     full = np.zeros(filled.shape, dtype=np.float32)
     full[y1:y2, x1:x2] = crop_prob
     return full
