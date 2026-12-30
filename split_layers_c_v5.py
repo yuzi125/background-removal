@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import gc
 import json
 import re
@@ -73,6 +74,11 @@ most eight visible_parts per person, only on pixels belonging to that person.
 "parts": list every visible body part of every person, with its clothing:
 head (face with all of the hair), torso, left and right upper_arm, forearm and
 hand, and hips_legs. Do not list hidden parts.
+- Also list, as separate entries, every one of these that is visible: tail,
+  wings, animal_ears, long_hair that hangs away from the head, hanging_sleeve
+  (wide cloth below the arm), skirt, cape or coat_tail, ribbon, and held_item.
+  Follow each tail back to the body it grows from to find its owner.
+- An arm entry includes its whole sleeve, up to the outer edge of the cloth.
 - Find the owner by following sleeves and limbs back to a shoulder. Never
   assume a part belongs to the person it touches or whose box contains it.
 - If something in front splits one part into separate visible pieces, list
@@ -98,8 +104,9 @@ Return only JSON: {{"corrections":[
 {{"number":0,"owner":"p1","part":"hand","bbox_2d":[x1,y1,x2,y2],"points":[[x,y]],"layer":5}}
 ]}}
 Give "owner" only when the owner is wrong. Give "bbox_2d" and "points" only
-when the outlined area is wrong. Use number 0 for a visible part that has no
-number. Coordinates are relative to the whole picture you see, in [0,1000].
+when the outlined area is wrong or misses some of the part. Use number 0 for a
+visible part that has no number; look especially for sleeves, tails, wings,
+long hair and skirts that are not outlined. Coordinates are relative to the whole picture you see, in [0,1000].
 Return {{"corrections":[]}} if nothing is wrong. Do not list correct parts.
 """
 
@@ -117,9 +124,14 @@ class ModeCConfig(base.PipelineConfig):
     qwen_seed: int = Field(default=0, ge=0, le=2**32 - 1)
     retry_overlap: bool = False
     hand_threshold: float = Field(default=0.35, ge=0, le=1)
-    part_window_pad: float = Field(default=0.1, ge=0, le=0.5)
+    part_window_pad: float = Field(default=0.25, ge=0, le=0.5)
     part_min_inside: float = Field(default=0.8, ge=0, le=1)
     qwen_review: bool = True
+    # 前景模型漏掉的部件（常見：尾巴、寬袖）可由高分的 SAM 部件遮罩補回。
+    rescue_parts: bool = True
+    sam_device: str = "cuda"  # "cpu" 僅供驗證切割，速度慢
+    rescue_min_score: float = Field(default=0.7, ge=0, le=1)
+    rescue_min_fg_cover: float = Field(default=0.15, ge=0, le=1)
     # 偽深度與遮擋補畫：預設關閉，關閉時行為與原版相同。門檻為起始值，需用實圖調整。
     use_depth: bool = False
     depth_short_side: int = Field(default=518, ge=140)
@@ -279,23 +291,35 @@ def align_faces(people: list[base.QwenCharacter], faces: list[Box]) -> None:
 class SamLarge:
     """一張圖只編碼一次，所有人物與部位共用同一座標系。"""
 
-    def __init__(self) -> None:
+    def __init__(self, device: str = "cuda") -> None:
         import torch
         from transformers import Sam2Model, Sam2Processor
 
         self.processor = Sam2Processor.from_pretrained(SAM_DIR, local_files_only=True)
         self.model = Sam2Model.from_pretrained(
             SAM_DIR, local_files_only=True, use_safetensors=True,
-        ).eval().to("cuda")
-        self.dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+        ).eval().to(device)
+        self.device = device
+        self.dtype = (
+            torch.bfloat16 if device == "cuda" and torch.cuda.is_bf16_supported()
+            else torch.float16
+        )
 
     def encode(self, image: Image.Image) -> None:
         import torch
 
         inputs = self.processor(images=image, return_tensors="pt")
         self.size = image.size
-        with torch.inference_mode(), torch.autocast("cuda", dtype=self.dtype):
-            self.features = self.model.get_image_embeddings(inputs.pixel_values.to("cuda"))
+        with torch.inference_mode(), self._autocast():
+            self.features = self.model.get_image_embeddings(inputs.pixel_values.to(self.device))
+
+    def _autocast(self):
+        import torch
+
+        # CPU 直接用 float32，不做混合精度。
+        if self.device != "cuda":
+            return contextlib.nullcontext()
+        return torch.autocast("cuda", dtype=self.dtype)
 
     def predict(
         self, positives: list[Point], negatives: list[Point], box: Box | None = None,
@@ -311,8 +335,8 @@ class SamLarge:
             return_tensors="pt",
         )
         inputs.pop("original_sizes", None)
-        with torch.inference_mode(), torch.autocast("cuda", dtype=self.dtype):
-            out = self.model(image_embeddings=self.features, **inputs.to("cuda"))
+        with torch.inference_mode(), self._autocast():
+            out = self.model(image_embeddings=self.features, **inputs.to(self.device))
             scores = out.iou_scores[0, 0].float().cpu().tolist()
             logits = out.pred_masks[0, 0].float().cpu().numpy()
         return [
@@ -511,7 +535,10 @@ def cut_part(
     part: Part, parts: list[Part], people: list[base.QwenCharacter],
     sam: SamLarge, foreground: np.ndarray, cfg: ModeCConfig,
 ) -> np.ndarray:
-    """框加點切一件；他人的點作負點，超出框太多的候選不用。"""
+    """框加點切一件；他人的點作負點，超出框太多的候選不用。
+
+    回傳的遮罩可能含有原本前景以外的像素（rescue_parts），呼叫端要併回前景。
+    """
     height, width = foreground.shape
     l, t, r, b = part.box
     dx, dy = (r - l) * cfg.part_window_pad, (b - t) * cfg.part_window_pad
@@ -521,7 +548,8 @@ def cut_part(
     window[wt:wb, wl:wr] = True
     others = [
         point for other in parts
-        if other is not part and (not other.owner or other.owner != part.owner)
+        # 主人未定的部件可能就是本人的袖子，不能當負點。
+        if other is not part and other.owner and other.owner != part.owner
         for point in other.points[:1]
     ]
     others += [p.positive[0] for i, p in enumerate(people, 1) if i != part.owner and p.positive]
@@ -530,19 +558,56 @@ def cut_part(
     negatives = sorted(negatives, key=lambda p: base._point_distance(p, center))[:6]
 
     best, best_key = np.zeros_like(foreground), None
+    box_area = max((r - l) * (b - t), 1)
     for mask, score in sam.predict(part.points, negatives, part.box):
         if (
             score < cfg.min_part_iou or not mask.any()
             or window[mask].mean() < cfg.part_min_inside
-            or foreground[mask].mean() < cfg.mask_min_fg_cover
         ):
             continue
         hits = sum(base._mask_point_hits(mask, [p]) for p in part.points)
         wrong = sum(base._mask_point_hits(mask, [p]) for p in negatives)
-        key = (hits - wrong, score)
+        cover = foreground[mask].mean()
+        rescue = (
+            cfg.rescue_parts and part.owner != 0 and score >= cfg.rescue_min_score
+            and hits == len(part.points) and not wrong
+            and cover >= cfg.rescue_min_fg_cover
+        )
+        if cover < cfg.mask_min_fg_cover and not rescue:
+            continue
+        kept = mask & window & foreground
+        if rescue:
+            kept |= _missed_pieces(mask & window, foreground)
+        # 只看分數容易選到袖口之類的小塊；同時考慮遮罩填滿定位框的程度。
+        x, y, w, h = cv2.boundingRect(kept.astype(np.uint8))
+        filled = max(0, min(r, x + w) - max(l, x)) * max(0, min(b, y + h) - max(t, y))
+        key = (hits - wrong, score + filled / box_area)
         if best_key is None or key > best_key:
-            best, best_key = mask & window & foreground, key
+            best, best_key = kept, key
     return _clean_mask(best, part.points)
+
+
+def _missed_pieces(mask: np.ndarray, foreground: np.ndarray) -> np.ndarray:
+    """遮罩超出前景的成片區域；開運算去掉沿輪廓的細邊，避免帶入背景光暈。"""
+    size = max(3, round(max(foreground.shape) * 0.004)) | 1
+    outside = (mask & ~foreground).astype(np.uint8)
+    outside = cv2.morphologyEx(outside, cv2.MORPH_OPEN, np.ones((size, size), np.uint8))
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(outside)
+    keep = stats[:, cv2.CC_STAT_AREA] >= 0.05 * mask.sum()
+    keep[0] = False
+    # 開運算在接縫留下的細縫補回來，否則尾巴會和身體斷開。
+    grown = cv2.dilate(keep[labels].astype(np.uint8), np.ones((size, size), np.uint8)) > 0
+    return grown & mask
+
+
+def _warn_owner(number: int, part: Part, evidence: list[Evidence]) -> None:
+    """Qwen 指定的主人與人物遮罩明顯矛盾時提醒人工檢查（不自動改）。"""
+    if not part.owner or not part.mask.any():
+        return
+    share = [float(e.person[part.mask].mean()) for e in evidence]
+    other = int(np.argmax(share))
+    if other != part.owner - 1 and share[other] > 0.7 and share[part.owner - 1] < 0.2:
+        print(f"請檢查：部件 {number}（{part.name}）標為 p{part.owner}，遮罩較像 p{other + 1}")
 
 
 def _clean_mask(mask: np.ndarray, points: list[Point]) -> np.ndarray:
@@ -752,7 +817,7 @@ def _release() -> None:
 
 
 def segment_batch(scenes: dict[Path, Scene], cfg: ModeCConfig) -> list[Draft]:
-    sam = SamLarge()
+    sam = SamLarge(cfg.sam_device)
     segmenter = base.AnimeSegmenter()
     drafts = []
     for path, (people, excludes, parts, payload) in scenes.items():
@@ -770,10 +835,18 @@ def segment_batch(scenes: dict[Path, Scene], cfg: ModeCConfig) -> list[Draft]:
         size = metrics.small_kernel
         edge = cv2.dilate(foreground.astype(np.uint8), np.ones((size, size), np.uint8))
         foreground |= (edge > 0) & (alpha > cfg.alpha_low)
+        rescued = np.zeros_like(foreground)
         for number, part in enumerate(parts, 1):
             part.mask = cut_part(part, parts, people, sam, foreground, cfg)
+            # 排除框（對話框等）內的像素不可藉由補回重新進入前景。
+            part.mask = base._apply_exclude_boxes(part.mask, safe)
             if not part.mask.any():
                 print(f"警告：部件 {number}（{part.name}）切不出可靠遮罩")
+            rescued |= part.mask & ~foreground
+            _warn_owner(number, part, evidence)
+        if rescued.any():
+            foreground |= rescued
+            print(f"補回前景模型漏掉的像素：{int(rescued.sum())}", flush=True)
         depth = (
             depth_order.estimate_depth(image, cfg.depth_short_side)
             if cfg.use_depth else None
@@ -868,7 +941,7 @@ def review_batch(drafts: list[Draft], cfg: ModeCConfig) -> list[list[Part]]:
 
 
 def recut_batch(drafts: list[Draft], recuts: list[list[Part]], cfg: ModeCConfig) -> None:
-    sam = SamLarge()
+    sam = SamLarge(cfg.sam_device)
     for draft, parts in zip(drafts, recuts, strict=True):
         if not parts:
             continue
@@ -877,6 +950,7 @@ def recut_batch(drafts: list[Draft], recuts: list[list[Part]], cfg: ModeCConfig)
             mask = cut_part(part, draft.parts, draft.people, sam, draft.foreground, cfg)
             if mask.any():
                 part.mask = mask
+                draft.foreground |= mask
             else:
                 print(f"警告：{draft.path.name} 的 {part.name} 重切失敗，保留原遮罩")
 
@@ -909,6 +983,42 @@ def _relative_json(draft: Draft) -> dict:
         for p in draft.parts
     ]
     return payload
+
+
+def export_masks(draft: Draft, cfg: ModeCConfig, root: Path) -> None:
+    """測試模式：只輸出預計切分的區塊，不做 LaMa、PSD、CLIP。"""
+    rgb = np.asarray(draft.image.convert("RGB"))
+    foreground = draft.foreground
+    owners = assign_regions(rgb, foreground, draft.evidence, cfg, draft.parts, draft.depth)
+    root = root / draft.path.stem
+    (root / "parts").mkdir(parents=True, exist_ok=True)
+    for old in [*root.glob("person_*.png"), *(root / "parts").glob("*.png")]:
+        old.unlink()  # 避免上一次多出來的人物或部件混進這次結果
+
+    def save(name: str, region: np.ndarray, color: tuple[int, int, int]) -> None:
+        # 區塊外淡化、區塊內上色，缺哪一塊一眼可見。
+        canvas = (rgb * 0.25 + 255 * 0.75).astype(np.uint8)
+        canvas[region] = (rgb[region] * 0.65 + np.array(color) * 0.35).astype(np.uint8)
+        Image.fromarray(canvas).save(root / name)
+
+    Image.fromarray(_preview(rgb, owners, foreground, draft.parts)).save(root / "overview.png")
+    save("foreground.png", foreground, (90, 90, 90))
+    for i in range(1, len(draft.people) + 1):
+        region = foreground & (owners == i)
+        save(f"person_{i}.png", region, _color(i))
+        if not region.any():
+            print(f"警告：人物 {i} 沒有分到任何像素")
+    save("unassigned.png", foreground & (owners == 0), _color(0))
+    lines = ["編號\t主人\t部件\t像素"]
+    for number, part in enumerate(draft.parts, 1):
+        owner = f"p{part.owner}" if part.owner else "unknown"
+        area = int(part.mask.sum()) if part.mask is not None else 0
+        lines.append(f"{number}\t{owner}\t{part.name}\t{area}")
+        if area:
+            name = re.sub(r"[^0-9A-Za-z_-]", "_", part.name)[:40]
+            save(f"parts/{number:02d}_{owner}_{name}.png", part.mask, _color(part.owner))
+    (root / "parts.txt").write_text("\n".join(lines), encoding="utf-8")
+    print(f"遮罩預覽：{root}", flush=True)
 
 
 def export(draft: Draft, cfg: ModeCConfig) -> None:
@@ -982,7 +1092,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-review", action="store_true", help="不讓 Qwen 複查切割結果")
     parser.add_argument("--depth", action="store_true", help="啟用偽深度：區域生長邊界、部件仲裁、圖層排序")
     parser.add_argument("--bleed", action="store_true", help="後排人物在遮擋下局部補畫（LaMa）")
+    parser.add_argument("--cpu", action="store_true", help="無顯卡驗證：需搭配 --hints-dir，全部用 CPU")
+    parser.add_argument("--masks-only", action="store_true", help="測試模式：只輸出切分遮罩預覽，不產生圖層檔")
     args = parser.parse_args(argv)
+    if args.cpu and not args.hints_dir:
+        parser.error("--cpu 需要 --hints-dir（Qwen 無法在此模式執行）")
     if args.bleed and args.preserve_original:
         parser.error("--bleed 與 --preserve-original 不能同時使用")
     data = json.loads(args.profile.read_text(encoding="utf-8")) if args.profile else {}
@@ -1004,6 +1118,9 @@ def main(argv: list[str] | None = None) -> int:
         data["use_depth"] = True
     if args.bleed:
         data["enable_bleed"] = True
+    if args.cpu:
+        data["sam_device"] = "cpu"
+        data["onnx_device"] = "cpu"
     cfg = ModeCConfig(**data)
     paths = base.iter_inputs(args.input)
     if not paths:
@@ -1011,38 +1128,45 @@ def main(argv: list[str] | None = None) -> int:
     if len({p.stem.casefold() for p in paths}) != len(paths):
         parser.error("輸入圖片有同名主檔名，請分開處理以免覆寫")
     required = [SAM_DIR / "model.safetensors", FACE_PATH]
-    if not cfg.preserve_original:
+    if not cfg.preserve_original and not args.masks_only:
         required.append(LAMA_PATH)
     for model in required:
         if not model.is_file():
             parser.error(f"找不到 {model}，請參考使用指令.txt")
     import torch
 
-    if not torch.cuda.is_available():
-        parser.error("Mode C 需要 CUDA 版 PyTorch")
+    if not args.cpu and not torch.cuda.is_available():
+        parser.error("Mode C 需要 CUDA 版 PyTorch（沒有顯卡可用 --cpu 搭配 --hints-dir）")
     if not HAND_PATH.is_file():
         print(f"提醒：找不到 {HAND_PATH}，只使用定位 JSON 內的手部資料")
     base.configure_onnx(cfg.onnx_device)
-    torch.cuda.reset_peak_memory_stats()
+    if not args.cpu:
+        torch.cuda.reset_peak_memory_stats()
     started = time.perf_counter()
     try:
         scenes = locate_batch(paths, cfg, args.hints_dir)
         print(f"定位階段耗時 {time.perf_counter() - started:.2f} 秒", flush=True)
-        print(f"定位階段 PyTorch 峰值 {torch.cuda.max_memory_allocated() / 2**30:.2f} GiB")
+        if not args.cpu:
+            print(f"定位階段 PyTorch 峰值 {torch.cuda.max_memory_allocated() / 2**30:.2f} GiB")
         torch.cuda.empty_cache()
-        torch.cuda.reset_peak_memory_stats()
+        if not args.cpu:
+            torch.cuda.reset_peak_memory_stats()
         drafts = segment_batch(scenes, cfg)
         _release()
         # 用 --hints-dir 代表人工校正過，不讓模型改掉。
-        if cfg.qwen_review and args.hints_dir is None:
+        if cfg.qwen_review and args.hints_dir is None and not args.masks_only:
             recuts = review_batch(drafts, cfg)
             _release()
             if any(recuts):
                 recut_batch(drafts, recuts, cfg)
                 _release()
         for draft in drafts:
-            export(draft, cfg)
-        print(f"分割階段 PyTorch 峰值 {torch.cuda.max_memory_allocated() / 2**30:.2f} GiB（不含 ONNX）")
+            if args.masks_only:
+                export_masks(draft, cfg, cfg.debug_dir or base.ROOT / "output" / "masks")
+            else:
+                export(draft, cfg)
+        if not args.cpu:
+            print(f"分割階段 PyTorch 峰值 {torch.cuda.max_memory_allocated() / 2**30:.2f} GiB（不含 ONNX）")
     finally:
         base.print_onnx_stats()
         base.release_onnx_sessions()

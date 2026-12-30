@@ -1,10 +1,5 @@
-推薦：多人拆圖＋背景修補
-.\.venv\Scripts\Activate.ps1
-python .\split_layers_c_v3.py --retry-overlap --debug-dir output\debug_c
-
-只拆圖，不生成任何補圖內容
-.\.venv\Scripts\Activate.ps1
-python .\split_layers_c_v3.py --retry-overlap --preserve-original
-
 .\.venv\Scripts\Activate.ps1
 python .\split_layers_c_v5.py --retry-overlap --debug-dir output\debug_c
+
+.\.venv\Scripts\Activate.ps1
+python split_layers_c_v5.py data --cpu --masks-only --hints-dir debug --debug-dir debug_masks
