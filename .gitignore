@@ -5,3 +5,5 @@ models/qwen3-vl-8b-uncensored/
 __pycache__/
 *.py[cod]
 data/
+debug_masks/
+debug/
