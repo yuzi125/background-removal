@@ -123,6 +123,7 @@ class ModeCConfig(base.PipelineConfig):
     head_pad_ratio: float = Field(default=0.5, ge=0, le=1)
     qwen_seed: int = Field(default=0, ge=0, le=2**32 - 1)
     retry_overlap: bool = False
+    identity_weight: float = Field(default=0, ge=0, le=1)
     hand_threshold: float = Field(default=0.35, ge=0, le=1)
     part_window_pad: float = Field(default=0.25, ge=0, le=0.5)
     part_min_inside: float = Field(default=0.8, ge=0, le=1)
@@ -415,15 +416,28 @@ def _pick(
     foreign: list[Point],
     foreground: np.ndarray,
     cfg: ModeCConfig,
+    avoid: list[Point] | None = None,
 ) -> np.ndarray:
     """篩掉吃到他人頭部、未命中本人或大幅偏離前景的候選。"""
+    best_mask = None
+    best_rank = -float("inf")
     for mask, score in sorted(candidates, key=lambda pair: -pair[1]):
         if score < cfg.min_part_iou:
             break
         if not base._mask_point_hits(mask, seeds[:1]) or base._mask_point_hits(mask, foreign):
             continue
-        if foreground[mask].mean() >= cfg.mask_min_fg_cover:
+        cover = foreground[mask].mean()
+        if cover < cfg.mask_min_fg_cover:
+            continue
+        if not cfg.identity_weight or avoid is None:
             return mask
+        own = base._mask_point_hits(mask, seeds[1:]) / max(1, len(seeds) - 1)
+        spill = base._mask_point_hits(mask, avoid) / max(1, len(avoid))
+        rank = score + cfg.identity_weight * (own - spill + cover)
+        if rank > best_rank:
+            best_mask, best_rank = mask, rank
+    if best_mask is not None:
+        return best_mask
     return np.zeros_like(foreground, dtype=bool)
 
 
@@ -491,6 +505,14 @@ def collect_evidence(
             raise ValueError(f"人物 {i + 1} 缺少定位點，請修正 points.json")
         foreign = [p.positive[0] for p in people if p is not person and p.positive]
         negatives = base._unique_points(foreign + person.negative)
+        avoid = None
+        if cfg.identity_weight and len(people) > 1:
+            others = [pt for q in people if q is not person for pt in q.positive[1:]]
+            # 共用點無法辨識身分，其他人的頭部已有硬性排除。
+            avoid = base._unique_points([
+                pt for pt in others + person.negative
+                if pt not in person.positive and pt not in foreign
+            ])
         anchor = person.positive[:1]
         hair = [p.point for p in person.parts if p.name == "hair"]
         groups = [anchor, base._unique_points(anchor + hair), person.positive]
@@ -498,7 +520,7 @@ def collect_evidence(
         prompts = list(dict.fromkeys(tuple(g) for g in groups))
         for group in prompts:
             masks = sam.predict(list(group), negatives, person.box)
-            votes += _pick(masks, anchor, foreign, foreground, cfg)
+            votes += _pick(masks, person.positive, foreign, foreground, cfg, avoid)
         person_mask = votes > len(prompts) // 2
         if not person_mask.any():
             person_mask = votes > 0
@@ -992,6 +1014,9 @@ def export_masks(draft: Draft, cfg: ModeCConfig, root: Path) -> None:
     owners = assign_regions(rgb, foreground, draft.evidence, cfg, draft.parts, draft.depth)
     root = root / draft.path.stem
     (root / "parts").mkdir(parents=True, exist_ok=True)
+    (root / "points.json").write_text(
+        json.dumps(_relative_json(draft), ensure_ascii=False, indent=2), encoding="utf-8"
+    )
     for old in [*root.glob("person_*.png"), *(root / "parts").glob("*.png")]:
         old.unlink()  # 避免上一次多出來的人物或部件混進這次結果
 
@@ -1082,6 +1107,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", type=Path, nargs="?", default=base.ROOT / "data")
     parser.add_argument("--profile", type=Path)
+    parser.add_argument("--identity-weight", type=float, help="多人整體遮罩的身分與前景權重（0–1，預設 0）")
     parser.add_argument("--onnx-device", choices=("auto", "cpu"), help="ONNX 裝置：auto（GPU 優先）或 cpu")
     parser.add_argument("--work-max-side", type=int, help="工作解析度長邊上限（預設 2048）")
     parser.add_argument("--no-adaptive-tiles", action="store_true", help="停用分塊，僅使用原本全圖推論")
@@ -1110,6 +1136,8 @@ def main(argv: list[str] | None = None) -> int:
         data["debug_dir"] = args.debug_dir
     if args.retry_overlap:
         data["retry_overlap"] = True
+    if args.identity_weight is not None:
+        data["identity_weight"] = args.identity_weight
     if args.preserve_original:
         data["preserve_original"] = True
     if args.no_review:
